@@ -1,5 +1,13 @@
 const $ = (s, root=document) => root.querySelector(s);
 const $$ = (s, root=document) => [...root.querySelectorAll(s)];
+const runtimeConfig = window.MEETFLOW_RUNTIME_CONFIG || {};
+function apiEndpoint(path){return (runtimeConfig.apiBaseUrl||"")+path;}
+function inviteOrigin(){return runtimeConfig.clientOrigin||location.origin;}
+function webSocketBase(){
+ if(runtimeConfig.webSocketUrl)return runtimeConfig.webSocketUrl;
+ const protocol=location.protocol==="https:"?"wss":"ws";
+ return protocol+"://"+location.host;
+}
 const hdVideoConstraints = {width:{ideal:1280},height:{ideal:720},frameRate:{ideal:30,max:30}};
 const state = {
   meeting: null, participantId: null, displayName: "Guest", ws: null,
@@ -109,7 +117,7 @@ function setControlIcon(button, icon, label) {
   button.setAttribute("aria-label", label);
 }
 async function api(url, options={}) {
-  const res = await fetch(url,{headers:{"Content-Type":"application/json"},...options});
+  const res = await fetch(apiEndpoint(url),{headers:{"Content-Type":"application/json"},credentials:"include",...options});
   const data = await res.json().catch(()=>({}));
   if(!res.ok) throw new Error(data.detail || `Request failed (${res.status})`);
   return data;
@@ -188,7 +196,7 @@ async function createMeeting(){
  }
 }
 function openCreated(m,scheduled){
- const inviteUrl=`${location.origin}/?meeting=${m.code}`;
+ const inviteUrl=`${inviteOrigin()}/?meeting=${m.code}`;
  openModal(`<div class="section-kicker">${scheduled?"MEETING SCHEDULED":"YOUR ROOM IS READY"}</div><h2 id="modalTitle">${escapeHtml(m.title)}</h2><p>${scheduled?"Your meeting has been saved.":"Share this invite link with the people you want to meet."}</p><div class="form-field"><label>Meeting code</label><input readonly value="${m.code}" id="createdCode"></div><div class="form-field"><label>Invitation link</label><input readonly value="${inviteUrl}" id="createdLink"></div><button class="btn btn-primary" id="copyCreated">Copy invitation link</button><button class="btn btn-secondary" id="enterCreated">${scheduled?"Open meeting":"Join meeting now"} →</button>`);
  $("#copyCreated").onclick=async()=>{await navigator.clipboard.writeText(inviteUrl).catch(()=>{});toast("Invite link copied if clipboard permission is available.");};
  $("#enterCreated").onclick=async()=>{closeModal();joinForm(m.code);};
@@ -218,7 +226,7 @@ function renderMeetings(){
  }
  container.innerHTML=meetings.map(m=>`<article class="meeting-card"><h3>${escapeHtml(m.title)}</h3><p>${escapeHtml(m.description||"A Meetflow meeting")}</p><div class="meeting-meta">${m.scheduled_at?`◷ ${new Date(m.scheduled_at).toLocaleString()}`:"Instant meeting"} · ${m.duration_minutes} min · <b>${escapeHtml(m.code)}</b></div><div class="meeting-actions"><button class="btn btn-primary small" data-join="${m.code}">Join →</button><button class="btn btn-secondary small" data-copy="${m.code}">Copy invite</button></div></article>`).join("");
  $$('[data-join]',container).forEach(button=>button.onclick=()=>joinForm(button.dataset.join));
- $$('[data-copy]',container).forEach(button=>button.onclick=async()=>{try{await navigator.clipboard.writeText(`${location.origin}/?meeting=${button.dataset.copy}`);toast("Invitation copied.");}catch{toast("Copy unavailable; open the meeting to copy its link.");}});
+ $$('[data-copy]',container).forEach(button=>button.onclick=async()=>{try{await navigator.clipboard.writeText(`${inviteOrigin()}/?meeting=${button.dataset.copy}`);toast("Invitation copied.");}catch{toast("Copy unavailable; open the meeting to copy its link.");}});
 }
 function updateMeetingInsights(meetings){
  const upcoming=meetings.filter(meeting=>meeting.scheduled_at&&new Date(meeting.scheduled_at)>new Date()).sort((a,b)=>new Date(a.scheduled_at)-new Date(b.scheduled_at));
@@ -352,7 +360,7 @@ async function startMeeting(preparedStream=null){
  addVideoTile(state.participantId,state.displayName,state.localStream,true);
  updateLocalMediaControls();
  const protocol=location.protocol==="https:"?"wss":"ws";
- state.ws=new WebSocket(`${protocol}://${location.host}/ws/${state.meeting.code}/${encodeURIComponent(state.participantId)}`);
+ state.ws=new WebSocket(`${webSocketBase()}/ws/${state.meeting.code}/${encodeURIComponent(state.participantId)}`);
  state.ws.onopen=()=>{$("#connectionStatus").classList.add("connected");$("#connectionStatus").innerHTML="<i></i> Connected";toast("Connected to meeting.");};
  state.ws.onmessage=async ev=>{let msg;try{msg=JSON.parse(ev.data)}catch{return;}await handleSignal(msg);};
  state.ws.onerror=()=>toast("Meeting signaling error. Check that the server is running.");
@@ -441,7 +449,7 @@ async function stopScreenShare(){
  const tile=$(`[data-peer="${CSS.escape(state.participantId)}"]`);if(tile){tile.querySelector("video").srcObject=state.localStream||null;tile.querySelector(".tile-name").textContent=`${state.displayName} (You)`;tile.querySelector(".avatar-fallback").style.display=state.cameraOff||!cameraTrack?"grid":"none";}
  $("#shareScreen").classList.remove("active");$("#shareScreen").querySelector("small").textContent="Share screen";$("#shareScreen").title="Share screen";$("#shareScreen").setAttribute("aria-label","Share screen");announce("Screen sharing has stopped.");
 }
-$("#copyInvite").onclick=async()=>{try{await navigator.clipboard.writeText(`${location.origin}/?meeting=${state.meeting.code}`);toast("Invitation link copied.");}catch{toast(`Meeting code: ${state.meeting.code}`);}};
+$("#copyInvite").onclick=async()=>{try{await navigator.clipboard.writeText(`${inviteOrigin()}/?meeting=${state.meeting.code}`);toast("Invitation link copied.");}catch{toast(`Meeting code: ${state.meeting.code}`);}};
 $("#chatForm").addEventListener("submit",e=>{e.preventDefault();const input=$("#chatInput"),message=input.value.trim();if(!message)return;const msg={type:"chat",name:state.displayName,message,time:new Date().toISOString()};appendChat(msg.name,msg.message,msg.time,true);sendSignal(msg);input.value="";});
 function appendChat(name,message,time,own){const empty=$("#chatMessages .chat-empty");empty?.remove();const item=document.createElement("div");item.className="chat-message";const b=document.createElement("b");b.textContent=name;const t=document.createElement("span");t.className="message-time";t.textContent=new Date(time||Date.now()).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"});b.append(t);const body=document.createElement("div");body.textContent=message;item.append(b,body);$("#chatMessages").append(item);$("#chatMessages").scrollTop=$("#chatMessages").scrollHeight;}
 $$(".panel-tab").forEach(btn=>btn.onclick=()=>{ $$(".panel-tab").forEach(b=>b.classList.toggle("active",b===btn));["chat","people","notes"].forEach(name=>$("#"+name+"Panel").hidden=name!==btn.dataset.panel);});

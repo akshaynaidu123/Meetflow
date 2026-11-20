@@ -35,7 +35,7 @@ function setSessionCookie(res, userId, remember = true) {
   res.cookie(config.sessionCookie, createSessionToken(userId, config.jwtSecret, Date.now(), maxAge), {
     httpOnly: true,
     secure: config.nodeEnv === "production",
-    sameSite: "lax",
+    sameSite: config.nodeEnv === "production" ? "none" : "lax",
     path: "/",
     maxAge
   });
@@ -64,14 +64,19 @@ function setTransientCookie(res, name, value, maxAge) {
   res.cookie(name, value, {
     httpOnly: true,
     secure: config.nodeEnv === "production",
-    sameSite: "lax",
+    sameSite: config.nodeEnv === "production" ? "none" : "lax",
     path: "/",
     maxAge
   });
 }
 
 function clearTransientCookie(res, name) {
-  res.clearCookie(name, { httpOnly: true, secure: config.nodeEnv === "production", sameSite: "lax", path: "/" });
+  res.clearCookie(name, {
+    httpOnly: true,
+    secure: config.nodeEnv === "production",
+    sameSite: config.nodeEnv === "production" ? "none" : "lax",
+    path: "/"
+  });
 }
 
 export function createAuthRouter({
@@ -343,7 +348,12 @@ router.post("/verify-otp", authRateLimit, async (req, res, next) => {
 
 router.get("/me", requireAuth, (req, res) => res.json({ user: safeUser(req.user) }));
 router.post("/logout", (_req, res) => {
-  res.clearCookie(config.sessionCookie, { httpOnly: true, secure: config.nodeEnv === "production", sameSite: "lax", path: "/" });
+  res.clearCookie(config.sessionCookie, {
+    httpOnly: true,
+    secure: config.nodeEnv === "production",
+    sameSite: config.nodeEnv === "production" ? "none" : "lax",
+    path: "/"
+  });
   res.json({ ok: true });
 });
 return router;

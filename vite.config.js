@@ -9,6 +9,7 @@ export default defineConfig(({ mode }) => {
 
   return {
     root: fileURLToPath(new URL("./client/", import.meta.url)),
+    envDir: fileURLToPath(new URL("./", import.meta.url)),
     plugins: [react()],
     server: {
       host: "127.0.0.1",

@@ -5,9 +5,10 @@ process.env.JWT_SECRET ||= "test-session-secret-012345678901234567890123";
 process.env.OTP_SECRET ||= "test-otp-secret-01234567890123456789012345";
 process.env.MONGODB_URI ||= "mongodb://127.0.0.1:27017/meetflow-test";
 
-const [{ createAuthRouter }, security] = await Promise.all([
+const [{ createAuthRouter }, security, { config }] = await Promise.all([
   import("../src/auth.js"),
-  import("../src/security.js")
+  import("../src/security.js"),
+  import("../src/config.js")
 ]);
 
 function makeModels() {
@@ -187,12 +188,15 @@ test("Google OAuth creates a first-time account and issues the normal Meetflow s
 
   const callback = await completeGoogleCallback(harness, oauthClient);
   assert.equal(callback.status, 302);
-  assert.equal(new URL(callback.headers.get("location")).pathname, "/welcome");
+  const welcomeUrl = new URL(callback.headers.get("location"));
+  assert.equal(welcomeUrl.pathname, "/welcome");
+  assert.equal(welcomeUrl.origin, config.clientOrigin);
   assert.equal(harness.users.length, 1);
   assert.equal(harness.users[0].email, profile.email);
   assert.equal(harness.users[0].googleId, profile.sub);
   const sessionCookie = callback.headers.getSetCookie().find(cookie => cookie.startsWith("meetflow_session="));
   assert.match(sessionCookie, /HttpOnly/i);
+  assert.match(sessionCookie, config.nodeEnv === "production" ? /SameSite=None/i : /SameSite=Lax/i);
   const token = sessionCookie.match(/meetflow_session=([^;]+)/)?.[1];
   assert.equal(security.verifySessionToken(token, process.env.JWT_SECRET)?.sub, harness.users[0]._id);
 });
@@ -222,6 +226,7 @@ test("Google OAuth logs into an existing Google account without creating a dupli
   assert.equal(destination.searchParams.get("next"), "/meetings");
   assert.equal(harness.users.length, 1);
   const sessionCookie = callback.headers.getSetCookie().find(cookie => cookie.startsWith("meetflow_session="));
+  assert.match(sessionCookie, config.nodeEnv === "production" ? /SameSite=None/i : /SameSite=Lax/i);
   const token = sessionCookie?.match(/meetflow_session=([^;]+)/)?.[1];
   assert.equal(security.verifySessionToken(token, process.env.JWT_SECRET)?.sub, existing._id);
 });

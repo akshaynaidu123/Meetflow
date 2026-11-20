@@ -3,6 +3,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import mongoose from "mongoose";
 import { app } from "./app.js";
 import { config } from "./config.js";
+import { isDevelopmentOrigin } from "./cors.js";
 import { connectToDatabase } from "./database.js";
 import { Meeting, User } from "./models.js";
 import { verifySessionToken } from "./security.js";
@@ -36,6 +37,7 @@ function isAllowedOrigin(origin, request) {
   try {
     const originUrl = new URL(origin);
     if (originUrl.origin === config.clientOrigin) return true;
+    if (config.nodeEnv !== "production" && isDevelopmentOrigin(origin)) return true;
     const forwardedProtocol = request.headers["x-forwarded-proto"]?.split(",")[0]?.trim();
     const requestProtocol = forwardedProtocol || (request.socket.encrypted ? "https" : "http");
     return originUrl.origin === `${requestProtocol}://${request.headers.host}`;
@@ -66,7 +68,7 @@ server.on("upgrade", async (request, socket, head) => {
       webSocketServer.emit("connection", client, authorization);
     });
   } catch (error) {
-    console.error("WebSocket authorization failed:", error);
+    console.error("WebSocket authorization failed:", error?.name || "Error", error?.code || "");
     rejectUpgrade(socket, 503, "Service Unavailable");
   }
 });
@@ -135,14 +137,15 @@ webSocketServer.on("connection", (socket, { room, participantId }) => {
 async function start() {
   await connectToDatabase();
   server.listen(config.port, "0.0.0.0", () => {
-    console.log(`Meetflow MERN server listening on http://127.0.0.1:${config.port}`);
+    console.log(`Meetflow MERN server listening on port ${config.port} on 0.0.0.0.`);
   });
 }
 
 start().catch(error => {
   console.error(
     "Meetflow could not connect to MongoDB. Check that the Atlas cluster is running, the database user's credentials are valid, and Atlas Network Access allows this Render service's outbound IP addresses.",
-    error
+    error?.name || "Error",
+    error?.code || ""
   );
   process.exitCode = 1;
 });

@@ -4,10 +4,13 @@ import {
   ArrowLeft, ArrowRight, AudioLines, Check, Eye, EyeOff, LockKeyhole, Mail,
   MessageCircle, ShieldCheck, Sparkles, Users, Video
 } from "lucide-react";
+import { apiUrl, normalizeApiBaseUrl } from "../../shared/runtime-config.js";
 import "./style.css";
 
+const apiBaseUrl = normalizeApiBaseUrl(import.meta.env.VITE_API_BASE_URL);
+
 async function requestApi(path, body) {
-  const response = await fetch(path, {
+  const response = await fetch(apiUrl(path, apiBaseUrl), {
     method: body ? "POST" : "GET",
     credentials: "include",
     headers: body ? { "Content-Type": "application/json" } : {},
@@ -25,9 +28,14 @@ async function requestApi(path, body) {
 function dashboardDestination() {
   const query = new URLSearchParams(location.search);
   const next = query.get("next");
-  if (next?.startsWith("/") && !next.startsWith("//")) return next;
+  if (next?.startsWith("/") && !next.startsWith("//")) {
+    return /^\/meetings(?:[?#]|$)/.test(next) && apiBaseUrl
+      ? apiUrl(next, apiBaseUrl)
+      : next;
+  }
   const code = query.get("meeting");
-  return code ? `/meetings?meeting=${encodeURIComponent(code)}` : "/meetings";
+  const destination = code ? `/meetings?meeting=${encodeURIComponent(code)}` : "/meetings";
+  return apiBaseUrl ? apiUrl(destination, apiBaseUrl) : destination;
 }
 
 function welcomeDestination(returning = false) {
@@ -139,7 +147,7 @@ function PasswordField({ label, value, onChange, autoComplete, placeholder, visi
 }
 
 function GoogleButton() {
-  return <a className="google-button" href="/api/auth/google"><GoogleMark /> Continue with Google</a>;
+  return <a className="google-button" href={apiUrl("/api/auth/google", apiBaseUrl)}><GoogleMark /> Continue with Google</a>;
 }
 
 function Divider() {
@@ -429,9 +437,14 @@ function WelcomePage() {
 function AuthApp() {
   const path = location.pathname.replace(/\/+$/, "") || "/";
   const welcome = path === "/welcome";
+  const meetingsPage = path === "/meetings";
   const [sessionError, setSessionError] = useState("");
 
   useEffect(() => {
+    if (meetingsPage && apiBaseUrl) {
+      location.replace(apiUrl(`${path}${location.search}${location.hash}`, apiBaseUrl));
+      return undefined;
+    }
     if (welcome) return undefined;
     let active = true;
     requestApi("/api/auth/me")
@@ -440,7 +453,7 @@ function AuthApp() {
         if (active && reason.status !== 401) setSessionError(reason.message);
       });
     return () => { active = false; };
-  }, [welcome]);
+  }, [welcome, meetingsPage, path]);
 
   const page = welcome ? <WelcomePage />
     : path === "/register" ? <RegisterPage />

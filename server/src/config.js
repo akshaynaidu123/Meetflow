@@ -1,5 +1,6 @@
 import dotenv from "dotenv";
 import { fileURLToPath } from "node:url";
+import { normalizeApiBaseUrl, normalizeWebSocketBaseUrl } from "../../shared/runtime-config.js";
 
 const rootEnvPath = fileURLToPath(new URL("../../.env", import.meta.url));
 const { parsed: rootEnv = {} } = dotenv.config({ path: rootEnvPath });
@@ -11,6 +12,7 @@ function envValue(name) {
   return typeof local === "string" ? local.trim() : "";
 }
 
+const nodeEnv = envValue("NODE_ENV") || "development";
 const requiredSecrets = ["JWT_SECRET", "OTP_SECRET"];
 for (const name of requiredSecrets) {
   const value = envValue(name);
@@ -18,26 +20,95 @@ for (const name of requiredSecrets) {
     throw new Error(`${name} must be configured with a random value of at least 32 characters.`);
   }
 }
+if (envValue("JWT_SECRET") === envValue("OTP_SECRET")) {
+  throw new Error("JWT_SECRET and OTP_SECRET must be different values.");
+}
 
-if (!envValue("MONGODB_URI")) {
+const mongoUri = envValue("MONGODB_URI");
+if (!mongoUri) {
   throw new Error("MONGODB_URI is required. Set it in your environment or .env file.");
+}
+if (!/^mongodb(?:\+srv)?:\/\//i.test(mongoUri)) {
+  throw new Error("MONGODB_URI must use the mongodb:// or mongodb+srv:// scheme.");
 }
 
 const vercelHost = envValue("VERCEL_PROJECT_PRODUCTION_URL") || envValue("VERCEL_URL");
 const vercelOrigin = vercelHost ? `https://${vercelHost}` : "";
-const clientOrigin = envValue("CLIENT_ORIGIN") || vercelOrigin || "http://127.0.0.1:5173";
+const configuredClientOrigin = envValue("CLIENT_ORIGIN") || (nodeEnv === "production" ? "" : vercelOrigin || "http://127.0.0.1:5173");
+if (!configuredClientOrigin) {
+  throw new Error("CLIENT_ORIGIN is required in production and must be the frontend origin.");
+}
+let clientOriginUrl;
+try {
+  clientOriginUrl = new URL(configuredClientOrigin);
+} catch {
+  throw new Error("CLIENT_ORIGIN must be a valid absolute HTTP(S) origin.");
+}
+if (
+  !["http:", "https:"].includes(clientOriginUrl.protocol) ||
+  clientOriginUrl.username ||
+  clientOriginUrl.password ||
+  clientOriginUrl.pathname !== "/" ||
+  clientOriginUrl.search ||
+  clientOriginUrl.hash ||
+  (nodeEnv === "production" && clientOriginUrl.protocol !== "https:")
+) {
+  throw new Error("CLIENT_ORIGIN must be an origin URL without a path; production requires HTTPS.");
+}
+const clientOrigin = clientOriginUrl.origin;
+const apiBaseUrl = normalizeApiBaseUrl(envValue("VITE_API_BASE_URL"));
+if (nodeEnv === "production" && apiBaseUrl && !apiBaseUrl.startsWith("https://")) {
+  throw new Error("VITE_API_BASE_URL must use HTTPS in production.");
+}
+const webSocketUrl = normalizeWebSocketBaseUrl(envValue("VITE_WS_URL"), apiBaseUrl);
+if (nodeEnv === "production" && webSocketUrl && !webSocketUrl.startsWith("wss://")) {
+  throw new Error("VITE_WS_URL must use WSS in production.");
+}
+const googleClientId = envValue("GOOGLE_CLIENT_ID");
+const googleClientSecret = envValue("GOOGLE_CLIENT_SECRET");
+if (Boolean(googleClientId) !== Boolean(googleClientSecret)) {
+  throw new Error("Configure both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET, or leave both unset.");
+}
+const configuredGoogleRedirectUri = envValue("GOOGLE_REDIRECT_URI");
+if (nodeEnv === "production" && googleClientId && !configuredGoogleRedirectUri) {
+  throw new Error("GOOGLE_REDIRECT_URI must be set to the production backend callback URL.");
+}
+const googleRedirectUri = configuredGoogleRedirectUri || `${clientOrigin}/api/auth/google/callback`;
+let googleRedirectUrl;
+try {
+  googleRedirectUrl = new URL(googleRedirectUri);
+} catch {
+  throw new Error("GOOGLE_REDIRECT_URI must be a valid absolute HTTP(S) URL.");
+}
+if (
+  !["http:", "https:"].includes(googleRedirectUrl.protocol) ||
+  googleRedirectUrl.username ||
+  googleRedirectUrl.password ||
+  googleRedirectUrl.pathname !== "/api/auth/google/callback" ||
+  googleRedirectUrl.search ||
+  googleRedirectUrl.hash ||
+  (nodeEnv === "production" && googleRedirectUrl.protocol !== "https:")
+) {
+  throw new Error("GOOGLE_REDIRECT_URI must be the exact /api/auth/google/callback URL; production requires HTTPS.");
+}
 const smtpPortValue = envValue("SMTP_PORT");
+const port = Number(envValue("PORT") || 8000);
+if (!Number.isInteger(port) || port < 1 || port > 65535) {
+  throw new Error("PORT must be a valid TCP port number.");
+}
 
 export const config = Object.freeze({
-  port: Number(envValue("PORT") || 8000),
-  nodeEnv: envValue("NODE_ENV") || "development",
-  mongoUri: envValue("MONGODB_URI"),
+  port,
+  nodeEnv,
+  mongoUri,
   jwtSecret: envValue("JWT_SECRET"),
   otpSecret: envValue("OTP_SECRET"),
   clientOrigin,
-  googleClientId: envValue("GOOGLE_CLIENT_ID"),
-  googleClientSecret: envValue("GOOGLE_CLIENT_SECRET"),
-  googleRedirectUri: envValue("GOOGLE_REDIRECT_URI") || `${clientOrigin}/api/auth/google/callback`,
+  apiBaseUrl,
+  webSocketUrl,
+  googleClientId,
+  googleClientSecret,
+  googleRedirectUri: googleRedirectUrl.toString(),
   smtp: Object.freeze({
     host: envValue("SMTP_HOST"),
     port: smtpPortValue ? Number(smtpPortValue) : 0,
