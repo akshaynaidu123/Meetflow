@@ -1,9 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-process.env.JWT_SECRET ||= "test-session-secret-012345678901234567890123";
-process.env.OTP_SECRET ||= "test-otp-secret-01234567890123456789012345";
-process.env.MONGODB_URI ||= "mongodb://127.0.0.1:27017/meetflow-test";
+process.env.NODE_ENV = "test";
+process.env.CLIENT_ORIGIN = "http://127.0.0.1:5173";
+process.env.CLIENT_ORIGINS = "https://preview.example.test";
+process.env.JWT_SECRET = "test-session-secret-012345678901234567890123";
+process.env.OTP_SECRET = "test-otp-secret-01234567890123456789012345";
+process.env.MONGODB_URI = "mongodb://127.0.0.1:27017/meetflow-test";
+process.env.GOOGLE_CLIENT_ID = "test-google-client-id";
+process.env.GOOGLE_CLIENT_SECRET = "test-google-client-secret";
+process.env.GOOGLE_REDIRECT_URI = "http://127.0.0.1:8000/api/auth/google/callback";
 
 const [{ createAuthRouter }, security, { config }] = await Promise.all([
   import("../src/auth.js"),
@@ -104,7 +110,12 @@ async function openHarness(deliverOtp, deliverPasswordReset, oauthClient) {
   app.use((req, _res, next) => {
     req.cookies = Object.fromEntries(String(req.headers.cookie || "").split(";").flatMap(part => {
       const separator = part.indexOf("=");
-      return separator < 0 ? [] : [[part.slice(0, separator).trim(), part.slice(separator + 1).trim()]];
+      if (separator < 0) return [];
+      try {
+        return [[part.slice(0, separator).trim(), decodeURIComponent(part.slice(separator + 1).trim())]];
+      } catch {
+        return [];
+      }
     }));
     next();
   });
@@ -146,17 +157,19 @@ function makeGoogleOAuthClient(profile) {
   };
 }
 
-async function completeGoogleCallback(harness, oauthClient) {
-  const started = await fetch(`${harness.baseUrl}/google`, { redirect: "manual" });
+async function completeGoogleCallback(harness, oauthClient, returnOrigin) {
+  const startUrl = new URL(`${harness.baseUrl}/google`);
+  if (returnOrigin) startUrl.searchParams.set("return_origin", returnOrigin);
+  const started = await fetch(startUrl, { redirect: "manual" });
   assert.equal(started.status, 302);
   assert.equal(new URL(started.headers.get("location")).searchParams.get("state"), oauthClient.issuedState);
-  const stateCookie = started.headers.getSetCookie().find(cookie => cookie.startsWith("meetflow_oauth_state="));
-  assert.ok(stateCookie);
+  const cookies = started.headers.getSetCookie().filter(cookie => cookie.startsWith("meetflow_oauth_state=") || cookie.startsWith("meetflow_oauth_origin="));
+  assert.ok(cookies.some(cookie => cookie.startsWith("meetflow_oauth_state=")));
   const callbackUrl = new URL(`${harness.baseUrl}/google/callback`);
   callbackUrl.searchParams.set("state", oauthClient.issuedState);
   callbackUrl.searchParams.set("code", "mock-google-code");
   const callback = await fetch(callbackUrl, {
-    headers: { cookie: stateCookie.split(";", 1)[0] },
+    headers: { cookie: cookies.map(cookie => cookie.split(";", 1)[0]).join("; ") },
     redirect: "manual"
   });
   return callback;
@@ -165,6 +178,47 @@ async function completeGoogleCallback(harness, oauthClient) {
 test("normalizes email addresses", () => {
   assert.equal(security.normalizeEmail("  NAVYA@Example.com "), "navya@example.com");
   assert.throws(() => security.normalizeEmail("not-an-email"), /valid email address/);
+});
+
+test("Google OAuth returns to an explicitly allowed Preview origin", async t => {
+  const profile = {
+    sub: "google-preview-user",
+    email: "google.preview@example.com",
+    email_verified: true,
+    name: "Google Preview User"
+  };
+  const oauthClient = makeGoogleOAuthClient(profile);
+  const harness = await openHarness(undefined, undefined, oauthClient);
+  t.after(() => closeHarness(harness));
+
+  const callback = await completeGoogleCallback(harness, oauthClient, "https://preview.example.test");
+  assert.equal(callback.status, 302);
+  assert.equal(new URL(callback.headers.get("location")).origin, "https://preview.example.test");
+});
+
+test("Google OAuth ignores an unapproved return origin", async t => {
+  const profile = {
+    sub: "google-untrusted-origin-user",
+    email: "google.untrusted@example.com",
+    email_verified: true,
+    name: "Google User"
+  };
+  const oauthClient = makeGoogleOAuthClient(profile);
+  const harness = await openHarness(undefined, undefined, oauthClient);
+  t.after(() => closeHarness(harness));
+
+  const callback = await completeGoogleCallback(harness, oauthClient, "https://attacker.example");
+  assert.equal(callback.status, 302);
+  assert.equal(new URL(callback.headers.get("location")).origin, config.clientOrigin);
+});
+
+test("session identity endpoint is not cacheable", async t => {
+  const harness = await openHarness();
+  t.after(() => closeHarness(harness));
+
+  const response = await fetch(`${harness.baseUrl}/me`);
+  assert.equal(response.status, 401);
+  assert.equal(response.headers.get("cache-control"), "no-store");
 });
 
 test("session tokens reject invalid signatures and expire", () => {

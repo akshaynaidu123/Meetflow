@@ -26,8 +26,8 @@ function sameRequestOrigin(req, origin) {
   }
 }
 
-export function createCorsMiddleware({ clientOrigin, nodeEnv }) {
-  const allowedOrigins = new Set([clientOrigin].filter(Boolean));
+export function createCorsMiddleware({ clientOrigin, clientOrigins = [], nodeEnv }) {
+  const allowedOrigins = new Set([clientOrigin, ...clientOrigins].filter(Boolean));
   if (nodeEnv !== "production") {
     for (const origin of DEVELOPMENT_ORIGINS) allowedOrigins.add(origin);
   }

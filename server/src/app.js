@@ -1,6 +1,7 @@
 import express from "express";
 import { fileURLToPath } from "node:url";
 import helmet from "helmet";
+import mongoose from "mongoose";
 import { authRouter, requireAuth } from "./auth.js";
 import { config } from "./config.js";
 import { createCorsMiddleware } from "./cors.js";
@@ -44,13 +45,17 @@ app.use((req, _res, next) => {
   next();
 });
 
-app.get("/api/health", (_req, res) => res.json({
-  status: "ok",
-  app: "Meetflow",
-  database: "mongodb",
-  max_room_participants: MAX_ROOM_PARTICIPANTS,
-  room_capacity_note: "Built for up to 100 participants per room with mesh-style WebRTC signaling."
-}));
+app.get("/api/health", (_req, res) => {
+  const databaseReady = mongoose.connection.readyState === 1;
+  return res.status(databaseReady ? 200 : 503).json({
+    status: databaseReady ? "ok" : "degraded",
+    app: "Meetflow",
+    database: "mongodb",
+    database_ready: databaseReady,
+    max_room_participants: MAX_ROOM_PARTICIPANTS,
+    room_capacity_note: "Built for up to 100 participants per room with mesh-style WebRTC signaling."
+  });
+});
 app.use("/api/auth", authRouter);
 app.get("/static/runtime-config.js", (_req, res) => {
   const runtimeConfig = JSON.stringify({

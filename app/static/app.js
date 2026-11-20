@@ -1,6 +1,8 @@
 const $ = (s, root=document) => root.querySelector(s);
 const $$ = (s, root=document) => [...root.querySelectorAll(s)];
 const runtimeConfig = window.MEETFLOW_RUNTIME_CONFIG || {};
+const MAX_SOCKET_RECONNECT_ATTEMPTS = 8;
+const MAX_SOCKET_RECONNECT_DELAY_MS = 30000;
 function apiEndpoint(path){return (runtimeConfig.apiBaseUrl||"")+path;}
 function inviteOrigin(){return runtimeConfig.clientOrigin||location.origin;}
 function webSocketBase(){
@@ -15,6 +17,7 @@ const state = {
   muted: false, cameraOff: false, screenSharing: false, recorder: null,
   recordingChunks: [], recordingStarted: 0, recordingTimer: null, chat: [],
   joined: false, raisedHand: false, focus: false, mediaReady: false,
+  reconnectTimer: null, reconnectResetTimer: null, reconnectAttempts: 0, intentionalDisconnect: false,
   startingMeeting: false
 };
 const controlIcons = {
@@ -352,6 +355,68 @@ async function enableLocalMedia(constraints={video:true,audio:true}){
   return false;
  }
 }
+function setConnectionStatus(label, connected=false){
+ const status=$("#connectionStatus");
+ status.classList.toggle("connected",connected);
+ status.innerHTML=`<i></i> ${label}`;
+}
+function clearReconnectTimer(){
+ if(state.reconnectTimer!==null){window.clearTimeout(state.reconnectTimer);state.reconnectTimer=null;}
+}
+function clearReconnectResetTimer(){
+ if(state.reconnectResetTimer!==null){window.clearTimeout(state.reconnectResetTimer);state.reconnectResetTimer=null;}
+}
+function scheduleSocketReconnect(){
+ if(!state.joined||state.intentionalDisconnect)return;
+ if(state.reconnectAttempts>=MAX_SOCKET_RECONNECT_ATTEMPTS){
+  setConnectionStatus("Connection lost");
+  toast("Meeting signaling could not reconnect. Leave and rejoin the meeting to try again.");
+  return;
+ }
+ const delay=Math.min(1000*2**state.reconnectAttempts,MAX_SOCKET_RECONNECT_DELAY_MS);
+ state.reconnectAttempts++;
+ setConnectionStatus(`Reconnecting in ${Math.ceil(delay/1000)}s`);
+ state.reconnectTimer=window.setTimeout(()=>{state.reconnectTimer=null;connectMeetingSocket();},delay);
+}
+function clearRemotePeers(){
+ for(const [peerId,pc] of state.peers){pc.close();$(`[data-peer="${CSS.escape(peerId)}"]`)?.remove();}
+ state.peers.clear();state.peerNames.clear();renderPeople();
+}
+function connectMeetingSocket(){
+ if(!state.joined||!state.meeting)return;
+ clearReconnectTimer();
+ let socket;
+ try{
+  socket=new WebSocket(`${webSocketBase()}/ws/${state.meeting.code}/${encodeURIComponent(state.participantId)}`);
+ }catch(error){
+  console.warn("Meeting signaling connection could not start.",error);
+  scheduleSocketReconnect();
+  return;
+ }
+ state.ws=socket;
+ socket.onopen=()=>{
+  if(state.ws!==socket)return;
+  const wasReconnecting=state.reconnectAttempts>0;
+  clearReconnectResetTimer();
+  if(wasReconnecting)state.reconnectResetTimer=window.setTimeout(()=>{state.reconnectAttempts=0;state.reconnectResetTimer=null;},30000);
+  setConnectionStatus("Connected",true);
+  toast(wasReconnecting?"Reconnected to meeting.":"Connected to meeting.");
+ };
+ socket.onmessage=async event=>{
+  if(state.ws!==socket)return;
+  let message;try{message=JSON.parse(event.data);}catch{return;}
+  await handleSignal(message);
+ };
+ socket.onerror=()=>{};
+ socket.onclose=()=>{
+  if(state.ws!==socket)return;
+  setConnectionStatus("Disconnected");
+  if(!state.joined||state.intentionalDisconnect)return;
+  clearReconnectResetTimer();
+  clearRemotePeers();
+  scheduleSocketReconnect();
+ };
+}
 async function startMeeting(preparedStream=null){
  meetingShell.hidden=false;document.body.style.overflow="hidden";
  $("#roomTitle").textContent=state.meeting.title;$("#roomCode").textContent=state.meeting.code;
@@ -359,12 +424,8 @@ async function startMeeting(preparedStream=null){
  state.localStream=preparedStream;state.mediaReady=!!preparedStream;state.muted=!preparedStream?.getAudioTracks().some(track=>track.enabled);state.cameraOff=!preparedStream?.getVideoTracks().some(track=>track.enabled);
  addVideoTile(state.participantId,state.displayName,state.localStream,true);
  updateLocalMediaControls();
- const protocol=location.protocol==="https:"?"wss":"ws";
- state.ws=new WebSocket(`${webSocketBase()}/ws/${state.meeting.code}/${encodeURIComponent(state.participantId)}`);
- state.ws.onopen=()=>{$("#connectionStatus").classList.add("connected");$("#connectionStatus").innerHTML="<i></i> Connected";toast("Connected to meeting.");};
- state.ws.onmessage=async ev=>{let msg;try{msg=JSON.parse(ev.data)}catch{return;}await handleSignal(msg);};
- state.ws.onerror=()=>toast("Meeting signaling error. Check that the server is running.");
- state.ws.onclose=()=>{$("#connectionStatus").classList.remove("connected");$("#connectionStatus").innerHTML="<i></i> Disconnected";};
+ clearReconnectResetTimer();state.joined=true;state.intentionalDisconnect=false;state.reconnectAttempts=0;
+ connectMeetingSocket();
  hideMeetingLaunch();
  $("#stageCaption").textContent=`${state.displayName} · ${state.meeting.title}`;
  try{const n=await api(`/api/meetings/${state.meeting.code}/notes`);$("#meetingNotes").value=n.content||"";}catch{}
@@ -392,8 +453,11 @@ async function makePeer(peerId,initiator){
  if(state.peers.has(peerId))return state.peers.get(peerId);
  const pc=new RTCPeerConnection(rtcConfig);state.peers.set(peerId,pc);state.peerNames.set(peerId,`Guest ${state.peers.size+1}`);
  if(state.localStream){
-  for(const track of state.localStream.getTracks()){
-   const sender=pc.addTrack(track,state.localStream);
+  const screenTrack=state.screenSharing?state.screenStream?.getVideoTracks()[0]:null;
+  const tracks=state.localStream.getTracks().filter(track=>track.kind!=="video"||!screenTrack).map(track=>({track,stream:state.localStream}));
+  if(screenTrack)tracks.push({track:screenTrack,stream:state.screenStream});
+  for(const {track,stream} of tracks){
+   const sender=pc.addTrack(track,stream);
    if(track.kind==="video")await preferVideoResolution(sender);
   }
  }
@@ -477,14 +541,15 @@ async function leaveMeeting(){
  if(state.recorder&&state.recorder.state!=="inactive")state.recorder.stop();
  if(state.screenSharing)await stopScreenShare();
  sendSignal({type:"leave",name:state.displayName});
- if(state.ws){state.ws.close();state.ws=null;}
+ state.intentionalDisconnect=true;state.joined=false;clearReconnectTimer();clearReconnectResetTimer();
+ if(state.ws){const socket=state.ws;state.ws=null;socket.close();}
  for(const pc of state.peers.values())pc.close();state.peers.clear();
  state.localStream?.getTracks().forEach(t=>t.stop());state.localStream=null;
  state.screenStream?.getTracks().forEach(t=>t.stop());state.screenStream=null;
- state.joined=false;meetingShell.hidden=true;meetingShell.classList.remove("focus-active","recording");document.body.style.overflow="";
+ meetingShell.hidden=true;meetingShell.classList.remove("focus-active","recording");document.body.style.overflow="";
  state.meeting=null;history.replaceState(null,"",location.pathname);toast("You left the meeting.");
  await loadMeetings();
 }
-window.addEventListener("beforeunload",()=>{state.localStream?.getTracks().forEach(t=>t.stop());state.screenStream?.getTracks().forEach(t=>t.stop());if(state.ws)state.ws.close();});
+window.addEventListener("beforeunload",()=>{state.intentionalDisconnect=true;state.joined=false;clearReconnectTimer();clearReconnectResetTimer();state.localStream?.getTracks().forEach(t=>t.stop());state.screenStream?.getTracks().forEach(t=>t.stop());if(state.ws)state.ws.close();});
 const urlMeeting=new URLSearchParams(location.search).get("meeting");
 if(urlMeeting)joinForm(urlMeeting);

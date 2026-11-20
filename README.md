@@ -60,7 +60,7 @@ The existing Python test suite for the original FastAPI backend remains availabl
 
 Vercel hosts the React/Vite frontend only. The Vercel build uses `npm ci`, `npm run build`, and `client/dist`. SPA paths such as `/forgot-password` fall back to the React entry point. API paths are not handled by a Vercel function.
 
-Configure `VITE_API_BASE_URL` in Vercel for the desired build environment as the Render backend's HTTPS origin (scheme and hostname, with no path). The frontend uses it for authentication and API requests. Do not put backend secrets in Vercel `VITE_*` variables. The backend allows credentialed browser requests only from its exact `CLIENT_ORIGIN`.
+Configure `VITE_API_BASE_URL` in each Vercel environment as the Render backend's HTTPS origin (scheme and hostname, with no path). A Vercel build fails when this value is missing or insecure, and the frontend refuses to send API requests to Vercel's SPA fallback. Do not put backend secrets in Vercel `VITE_*` variables. The backend allows credentialed browser requests only from exact origins in `CLIENT_ORIGIN` and the optional comma-separated `CLIENT_ORIGINS` list.
 
 Meeting pages are served by the Render backend at `/meetings`; they are opened after sign-in. Configure `VITE_WS_URL` on Render as the backend's WSS origin if you need to override the meeting client's default same-host connection. Keep the signaling service on a single instance until meeting-room state is shared across instances.
 
@@ -68,7 +68,7 @@ Meeting pages are served by the Render backend at `/meetings`; they are opened a
 
 The repository includes a Render Blueprint in `render.yaml`. Create the Node web service from the repository root. It runs `npm ci && npm run build`, starts with `npm start`, binds to Render's `PORT` on `0.0.0.0`, and checks `/api/health`.
 
-Set `CLIENT_ORIGIN` to the exact public Vercel frontend origin (HTTPS, no path). Configure `MONGODB_URI`, separate generated `JWT_SECRET`/`OTP_SECRET`, and the SMTP values in Render. Set `VITE_WS_URL` to the Render service's WSS origin if overriding the default. Set `GOOGLE_REDIRECT_URI` to `https://<render-service-domain>/api/auth/google/callback` and register that exact URL in the Google OAuth client's authorized redirect URIs. Configure the Google client ID and secret in Render. The backend callback returns to the configured `CLIENT_ORIGIN`.
+Set `CLIENT_ORIGIN` to the primary public Vercel frontend origin (HTTPS, no path). Add any Preview frontend origin that needs authenticated access to the comma-separated `CLIENT_ORIGINS` list using exact HTTPS origins; wildcard domains are rejected. Configure `MONGODB_URI`, separate generated `JWT_SECRET`/`OTP_SECRET`, and the SMTP values in Render. Set `VITE_WS_URL` to the Render service's WSS origin if overriding the default. Set `GOOGLE_REDIRECT_URI` to `https://<render-service-domain>/api/auth/google/callback` and register that exact URL in the Google OAuth client's authorized redirect URIs. Configure the Google client ID and secret in Render. Google login stores a validated frontend return origin through the callback and redirects only to `CLIENT_ORIGIN` or an exact `CLIENT_ORIGINS` entry.
 
 The Render service runs Express, MongoDB-backed API routes, the meeting page, and WebSocket signaling. The browser sends API requests directly to the Render origin. Credentialed CORS and secure cross-site cookies are enabled for the exact configured frontend origin. Keep the service single-instance while the room registry is held in process memory.
 

@@ -3,7 +3,9 @@ import { fileURLToPath } from "node:url";
 import { normalizeApiBaseUrl, normalizeWebSocketBaseUrl } from "../../shared/runtime-config.js";
 
 const rootEnvPath = fileURLToPath(new URL("../../.env", import.meta.url));
-const { parsed: rootEnv = {} } = dotenv.config({ path: rootEnvPath });
+const { parsed: rootEnv = {} } = process.env.NODE_ENV === "test"
+  ? {}
+  : dotenv.config({ path: rootEnvPath });
 
 function envValue(name) {
   const inherited = process.env[name];
@@ -56,6 +58,32 @@ if (
   throw new Error("CLIENT_ORIGIN must be an origin URL without a path; production requires HTTPS.");
 }
 const clientOrigin = clientOriginUrl.origin;
+const clientOrigins = new Set([clientOrigin]);
+for (const candidate of envValue("CLIENT_ORIGINS").split(",").map(value => value.trim()).filter(Boolean)) {
+  let originUrl;
+  try {
+    originUrl = new URL(candidate);
+  } catch {
+    throw new Error("CLIENT_ORIGINS entries must be valid absolute HTTP(S) origins.");
+  }
+  if (
+    candidate.includes("*") ||
+    !["http:", "https:"].includes(originUrl.protocol) ||
+    originUrl.username ||
+    originUrl.password ||
+    originUrl.pathname !== "/" ||
+    originUrl.search ||
+    originUrl.hash ||
+    (nodeEnv === "production" && originUrl.protocol !== "https:")
+  ) {
+    throw new Error("CLIENT_ORIGINS entries must be exact origins without paths; production requires HTTPS.");
+  }
+  clientOrigins.add(originUrl.origin);
+}
+if (nodeEnv !== "production") {
+  clientOrigins.add("http://127.0.0.1:5173");
+  clientOrigins.add("http://localhost:5173");
+}
 const apiBaseUrl = normalizeApiBaseUrl(envValue("VITE_API_BASE_URL"));
 if (nodeEnv === "production" && apiBaseUrl && !apiBaseUrl.startsWith("https://")) {
   throw new Error("VITE_API_BASE_URL must use HTTPS in production.");
@@ -104,6 +132,7 @@ export const config = Object.freeze({
   jwtSecret: envValue("JWT_SECRET"),
   otpSecret: envValue("OTP_SECRET"),
   clientOrigin,
+  clientOrigins: Object.freeze([...clientOrigins]),
   apiBaseUrl,
   webSocketUrl,
   googleClientId,

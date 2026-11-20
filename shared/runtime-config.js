@@ -26,6 +26,17 @@ export function normalizeApiBaseUrl(value) {
   return parseOrigin(value, "VITE_API_BASE_URL", ["http:", "https:"]);
 }
 
+export function validateApiBaseUrlForBuild(value, { isVercelBuild = false } = {}) {
+  const apiBaseUrl = normalizeApiBaseUrl(value);
+  if (isVercelBuild && !apiBaseUrl) {
+    throw new Error("VITE_API_BASE_URL must be set to the backend HTTPS origin for Vercel builds.");
+  }
+  if (isVercelBuild && !apiBaseUrl.startsWith("https://")) {
+    throw new Error("VITE_API_BASE_URL must use HTTPS for Vercel builds.");
+  }
+  return apiBaseUrl;
+}
+
 export function normalizeWebSocketBaseUrl(value, apiBaseUrl = "", page = {}) {
   const configured = String(value ?? "").trim();
   let base;
@@ -62,6 +73,20 @@ export function apiUrl(path, apiBaseUrl = "") {
     throw new Error("API paths must be absolute paths on the configured API origin.");
   }
   return `${normalizeApiBaseUrl(apiBaseUrl)}${path}`;
+}
+
+export function apiUrlForPage(path, apiBaseUrl = "", pageHostname = "") {
+  const apiOrigin = normalizeApiBaseUrl(apiBaseUrl);
+  const hostname = String(pageHostname ?? "").trim().toLowerCase();
+  const isVercelHost = hostname === "vercel.app" || hostname.endsWith(".vercel.app");
+
+  if (isVercelHost && !apiOrigin) {
+    throw new Error("VITE_API_BASE_URL is missing. Configure it with the Render backend HTTPS origin for this Vercel deployment.");
+  }
+  if (isVercelHost && !apiOrigin.startsWith("https://")) {
+    throw new Error("VITE_API_BASE_URL must use HTTPS for Vercel deployments.");
+  }
+  return apiUrl(path, apiOrigin);
 }
 
 export function meetingWebSocketUrl({ webSocketUrl = "", apiBaseUrl = "", pageProtocol = "http:", pageHost = "127.0.0.1:5173", room, participantId } = {}) {

@@ -4,25 +4,21 @@ import {
   ArrowLeft, ArrowRight, AudioLines, Check, Eye, EyeOff, LockKeyhole, Mail,
   MessageCircle, ShieldCheck, Sparkles, Users, Video
 } from "lucide-react";
-import { apiUrl, normalizeApiBaseUrl } from "../../shared/runtime-config.js";
+import { apiUrl, apiUrlForPage, normalizeApiBaseUrl } from "../../shared/runtime-config.js";
+import { parseApiResponse } from "../../shared/api-response.js";
 import "./style.css";
 
 const apiBaseUrl = normalizeApiBaseUrl(import.meta.env.VITE_API_BASE_URL);
 
 async function requestApi(path, body) {
-  const response = await fetch(apiUrl(path, apiBaseUrl), {
+  const response = await fetch(apiUrlForPage(path, apiBaseUrl, location.hostname), {
     method: body ? "POST" : "GET",
     credentials: "include",
+    ...(path === "/api/auth/me" ? { cache: "no-store" } : {}),
     headers: body ? { "Content-Type": "application/json" } : {},
     body: body ? JSON.stringify(body) : undefined
   });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    const error = new Error(data.detail || "Something went wrong. Please try again.");
-    error.status = response.status;
-    throw error;
-  }
-  return data;
+  return parseApiResponse(response);
 }
 
 function dashboardDestination() {
@@ -147,7 +143,15 @@ function PasswordField({ label, value, onChange, autoComplete, placeholder, visi
 }
 
 function GoogleButton() {
-  return <a className="google-button" href={apiUrl("/api/auth/google", apiBaseUrl)}><GoogleMark /> Continue with Google</a>;
+  let href;
+  try {
+    const loginUrl = new URL(apiUrlForPage("/api/auth/google", apiBaseUrl, location.hostname), location.href);
+    loginUrl.searchParams.set("return_origin", location.origin);
+    href = loginUrl.toString();
+  } catch {
+    href = undefined;
+  }
+  return <a className="google-button" href={href} aria-disabled={!href} title={href ? undefined : "Google sign-in needs VITE_API_BASE_URL configured for this Vercel deployment."} onClick={event => { if (!href) event.preventDefault(); }}><GoogleMark /> Continue with Google</a>;
 }
 
 function Divider() {
@@ -409,11 +413,19 @@ function ResetPasswordPage() {
 
 function WelcomePage() {
   const [validating, setValidating] = useState(true);
+  const [validationError, setValidationError] = useState("");
   const returning = new URLSearchParams(location.search).get("returning") === "1";
   useEffect(() => {
     requestApi("/api/auth/me")
       .then(() => setValidating(false))
-      .catch(() => location.replace("/"));
+      .catch(reason => {
+        if (reason.status === 401) {
+          location.replace("/");
+          return;
+        }
+        setValidationError(reason.message || "Could not verify your session. Please try again.");
+        setValidating(false);
+      });
   }, []);
 
   return <div className="welcome-page">
@@ -428,6 +440,7 @@ function WelcomePage() {
       <span className="card-kicker"><Sparkles size={14} /> {returning ? "WELCOME BACK" : "YOU’RE ALL SET"}</span>
       <h1>{returning ? "Welcome back" : "Welcome to Meetflow"}</h1>
       <p>{returning ? "You’re signed in and ready to pick up where your team left off." : "Your account is ready. It’s time to bring your best conversations to life."}</p>
+      {validationError && <p className="session-error" role="alert">{validationError}</p>}
       <a className="submit-button welcome-cta" href={validating ? undefined : dashboardDestination()} aria-disabled={validating}>{validating ? "Getting things ready…" : returning ? "Go to your workspace" : "Get started"} {validating ? <span className="spinner" /> : <ArrowRight size={17} />}</a>
       <div className="welcome-proof"><ShieldCheck size={15} /> Your workspace is ready and waiting.</div>
     </div>

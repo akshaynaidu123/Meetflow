@@ -1,7 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { apiUrl, createRuntimeConfig, meetingWebSocketUrl } from "../../shared/runtime-config.js";
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { apiUrl, apiUrlForPage, createRuntimeConfig, meetingWebSocketUrl, validateApiBaseUrlForBuild } from "../../shared/runtime-config.js";
+import { parseApiResponse } from "../../shared/api-response.js";
 import { createCorsMiddleware } from "../src/cors.js";
 
 test("API base URL selection preserves relative local requests and normalizes production origins", () => {
@@ -16,6 +19,52 @@ test("API base URL selection preserves relative local requests and normalizes pr
   });
   assert.equal(production.apiBaseUrl, "https://meetflow-api.example.com");
   assert.equal(apiUrl("/api/auth/me", production.apiBaseUrl), "https://meetflow-api.example.com/api/auth/me");
+});
+
+test("Vercel builds fail safely when the backend origin is missing or insecure", () => {
+  assert.equal(validateApiBaseUrlForBuild("", { isVercelBuild: false }), "");
+  assert.equal(validateApiBaseUrlForBuild("https://api.example.com", { isVercelBuild: true }), "https://api.example.com");
+  assert.throws(() => validateApiBaseUrlForBuild("", { isVercelBuild: true }), /VITE_API_BASE_URL must be set/);
+  assert.throws(() => validateApiBaseUrlForBuild("http://api.example.com", { isVercelBuild: true }), /must use HTTPS/);
+});
+
+test("API URL selection keeps Vite proxy paths local and refuses Vercel same-origin fallbacks", () => {
+  assert.equal(apiUrlForPage("/api/auth/me", "", "127.0.0.1"), "/api/auth/me");
+  assert.equal(
+    apiUrlForPage("/api/auth/me", "https://meetflow-api.example.com", "meetflow-preview.vercel.app"),
+    "https://meetflow-api.example.com/api/auth/me"
+  );
+  assert.throws(
+    () => apiUrlForPage("/api/auth/me", "", "meetflow-preview.vercel.app"),
+    /VITE_API_BASE_URL is missing/
+  );
+  assert.throws(
+    () => apiUrlForPage("/api/auth/me", "http://api.example.com", "meetflow-preview.vercel.app"),
+    /must use HTTPS/
+  );
+});
+
+test("API response parsing rejects HTML SPA fallbacks and preserves JSON auth errors", async () => {
+  const html = new Response("<!doctype html><html><body>SPA</body></html>", {
+    status: 200,
+    headers: { "Content-Type": "text/html" }
+  });
+  await assert.rejects(parseApiResponse(html), /web page instead of JSON/);
+
+  const unauthorized = new Response(JSON.stringify({ detail: "Please sign in to continue." }), {
+    status: 401,
+    headers: { "Content-Type": "application/json; charset=utf-8" }
+  });
+  await assert.rejects(parseApiResponse(unauthorized), error => error.status === 401 && /Please sign in/.test(error.message));
+
+  const notModified = new Response(null, { status: 304 });
+  await assert.rejects(parseApiResponse(notModified), error => error.status === 304);
+
+  const success = new Response(JSON.stringify({ user: { id: "test-user" } }), {
+    status: 200,
+    headers: { "Content-Type": "application/json" }
+  });
+  assert.deepEqual(await parseApiResponse(success), { user: { id: "test-user" } });
 });
 
 test("WebSocket URL selection uses configured WSS, derives from HTTPS API, or falls back locally", () => {
@@ -61,7 +110,11 @@ async function openCorsHarness(options) {
 }
 
 test("CORS permits only the configured production origin with credentialed preflight", async t => {
-  const harness = await openCorsHarness({ clientOrigin: "https://app.example.com", nodeEnv: "production" });
+  const harness = await openCorsHarness({
+    clientOrigin: "https://app.example.com",
+    clientOrigins: ["https://preview.example.test"],
+    nodeEnv: "production"
+  });
   t.after(() => harness.close());
 
   const preflight = await fetch(`${harness.baseUrl}/resource`, {
@@ -77,6 +130,14 @@ test("CORS permits only the configured production origin with credentialed prefl
   assert.equal(preflight.headers.get("access-control-allow-credentials"), "true");
   assert.doesNotMatch(preflight.headers.get("access-control-allow-origin"), /\*/);
 
+  const preview = await fetch(`${harness.baseUrl}/resource`, {
+    method: "POST",
+    headers: { Origin: "https://preview.example.test", "Content-Type": "application/json" },
+    body: "{}"
+  });
+  assert.equal(preview.status, 200);
+  assert.equal(preview.headers.get("access-control-allow-origin"), "https://preview.example.test");
+
   const rejected = await fetch(`${harness.baseUrl}/resource`, {
     method: "POST",
     headers: { Origin: "https://untrusted.example", "Content-Type": "application/json" },
@@ -84,6 +145,13 @@ test("CORS permits only the configured production origin with credentialed prefl
   });
   assert.equal(rejected.status, 403);
   assert.equal(rejected.headers.has("access-control-allow-origin"), false);
+
+  const lookalike = await fetch(`${harness.baseUrl}/resource`, {
+    method: "POST",
+    headers: { Origin: "https://preview.example.test.attacker.example", "Content-Type": "application/json" },
+    body: "{}"
+  });
+  assert.equal(lookalike.status, 403);
 
   const oauthCallback = await fetch(`${harness.baseUrl}/oauth/callback`, {
     headers: { Origin: "https://accounts.google.com" },
@@ -105,4 +173,12 @@ test("CORS accepts loopback development origins without opening production origi
   t.after(() => production.close());
   const localFromProduction = await fetch(`${production.baseUrl}/resource`, { method: "POST", headers: { Origin: "http://localhost:5173" }, body: "{}" });
   assert.equal(localFromProduction.status, 403);
+});
+
+test("Vercel serves the SPA fallback without routing application APIs to a serverless function", async () => {
+  const configPath = fileURLToPath(new URL("../../vercel.json", import.meta.url));
+  const config = JSON.parse(await readFile(configPath, "utf8"));
+  assert.equal(config.outputDirectory, "client/dist");
+  assert.deepEqual(config.rewrites, [{ source: "/:path*", destination: "/index.html" }]);
+  assert.equal("functions" in config, false);
 });

@@ -1,6 +1,6 @@
 import mongoose from "mongoose";
 import { config } from "./config.js";
-import { Meeting, User } from "./models.js";
+import { Meeting, OtpChallenge, PasswordReset, User } from "./models.js";
 
 let connectionPromise;
 let databaseReady = false;
@@ -13,7 +13,7 @@ export async function connectToDatabase() {
       if (mongoose.connection.readyState !== 1) {
         await mongoose.connect(config.mongoUri);
       }
-      await Promise.all([User.init(), Meeting.init()]);
+      await Promise.all([User.init(), OtpChallenge.init(), PasswordReset.init(), Meeting.init()]);
       databaseReady = true;
     })();
   }

@@ -231,7 +231,10 @@ router.get("/google", (req, res) => {
     return res.redirect(`${config.clientOrigin}/?authError=google_not_configured`);
   }
   const state = randomBytes(32).toString("base64url");
+  const requestedOrigin = String(req.query?.return_origin || "");
+  const returnOrigin = config.clientOrigins.includes(requestedOrigin) ? requestedOrigin : config.clientOrigin;
   setTransientCookie(res, "meetflow_oauth_state", state, 10 * 60 * 1000);
+  setTransientCookie(res, "meetflow_oauth_origin", returnOrigin, 10 * 60 * 1000);
   return res.redirect(oauthClient.generateAuthUrl({
     access_type: "online",
     scope: ["openid", "email", "profile"],
@@ -240,10 +243,13 @@ router.get("/google", (req, res) => {
 });
 
 router.get("/google/callback", async (req, res, next) => {
-  const loginUrl = new URL("/", config.clientOrigin);
+  const storedOrigin = req.cookies?.meetflow_oauth_origin || "";
+  const returnOrigin = config.clientOrigins.includes(storedOrigin) ? storedOrigin : config.clientOrigin;
+  const loginUrl = new URL("/", returnOrigin);
   const returnedState = String(req.query?.state || "");
   const storedState = req.cookies?.meetflow_oauth_state || "";
   clearTransientCookie(res, "meetflow_oauth_state");
+  clearTransientCookie(res, "meetflow_oauth_origin");
   if (req.query?.error === "access_denied") {
     loginUrl.searchParams.set("authError", "google_cancelled");
     return res.redirect(loginUrl.toString());
@@ -283,7 +289,7 @@ router.get("/google/callback", async (req, res, next) => {
       await user.save();
     }
     setSessionCookie(res, user._id);
-    const welcomeUrl = new URL("/welcome", config.clientOrigin);
+    const welcomeUrl = new URL("/welcome", returnOrigin);
     if (!isNewUser) {
       welcomeUrl.searchParams.set("returning", "1");
       welcomeUrl.searchParams.set("next", "/meetings");
@@ -346,7 +352,10 @@ router.post("/verify-otp", authRateLimit, async (req, res, next) => {
   }
 });
 
-router.get("/me", requireAuth, (req, res) => res.json({ user: safeUser(req.user) }));
+router.get("/me", (req, res, next) => {
+  res.set("Cache-Control", "no-store");
+  return next();
+}, requireAuth, (req, res) => res.json({ user: safeUser(req.user) }));
 router.post("/logout", (_req, res) => {
   res.clearCookie(config.sessionCookie, {
     httpOnly: true,
