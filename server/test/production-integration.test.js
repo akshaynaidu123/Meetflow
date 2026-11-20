@@ -67,6 +67,20 @@ test("API response parsing rejects HTML SPA fallbacks and preserves JSON auth er
   assert.deepEqual(await parseApiResponse(success), { user: { id: "test-user" } });
 });
 
+test("Vercel meeting list filtering shows all saved meetings when search is empty", async () => {
+  const { filterMeetings } = await import("../../app/static/meeting-list.js");
+  const meetings = [
+    { title: "Weekly sync", description: "Roadmap", code: "AB12CD34", scheduled_at: "2030-01-01T10:00:00Z" },
+    { title: "Quick check-in", description: "", code: "EF56GH78", scheduled_at: null }
+  ];
+
+  assert.deepEqual(filterMeetings(meetings, "", "all"), meetings);
+  assert.deepEqual(filterMeetings(meetings, "", "scheduled"), [meetings[0]]);
+  assert.deepEqual(filterMeetings(meetings, "", "instant"), [meetings[1]]);
+  assert.deepEqual(filterMeetings(meetings, "roadmap", "all"), [meetings[0]]);
+  assert.deepEqual(filterMeetings(meetings, "no match", "all"), []);
+});
+
 test("WebSocket URL selection uses configured WSS, derives from HTTPS API, or falls back locally", () => {
   const explicit = createRuntimeConfig({
     apiBaseUrl: "https://api.example.com",

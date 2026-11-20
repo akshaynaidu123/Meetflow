@@ -1,8 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { createServer } from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
 import { attachRoomSignaling } from "../src/signaling.js";
+import { queuePendingIceCandidate, takePendingIceCandidates } from "../../app/static/ice-candidate-queue.js";
+import { closeServersGracefully } from "../src/lifecycle.js";
 
 async function openSignalingHarness(maxParticipants = 100) {
   const server = createServer();
@@ -21,7 +24,9 @@ async function openSignalingHarness(maxParticipants = 100) {
   });
   const address = server.address();
   return {
+    server,
     rooms,
+    webSocketServer,
     url: `ws://127.0.0.1:${address.port}/ws/AB12CD34`,
     async close() {
       const clients = [...webSocketServer.clients];
@@ -122,4 +127,38 @@ test("room signaling enforces its participant limit", async t => {
   assert.match((await errorMessage).message, /limit of 1/);
   await new Promise(resolve => rejected.once("close", resolve));
   alice.socket.close();
+});
+
+test("ICE candidates can be queued before a peer description and are bounded", () => {
+  const queue = new Map();
+  assert.equal(queuePendingIceCandidate(queue, "peer-1", { candidate: "candidate-a" }, { maxPeers: 2, maxCandidatesPerPeer: 2 }), true);
+  assert.equal(queuePendingIceCandidate(queue, "peer-1", { candidate: "candidate-b" }, { maxPeers: 2, maxCandidatesPerPeer: 2 }), true);
+  assert.equal(queuePendingIceCandidate(queue, "peer-1", { candidate: "candidate-c" }, { maxPeers: 2, maxCandidatesPerPeer: 2 }), false);
+  assert.deepEqual(takePendingIceCandidates(queue, "peer-1"), [
+    { candidate: "candidate-a" },
+    { candidate: "candidate-b" }
+  ]);
+  assert.equal(queue.has("peer-1"), false);
+
+  assert.equal(queuePendingIceCandidate(queue, "peer-2", { candidate: "candidate-a" }, { maxPeers: 1, maxCandidatesPerPeer: 2 }), true);
+  assert.equal(queuePendingIceCandidate(queue, "peer-3", { candidate: "candidate-b" }, { maxPeers: 1, maxCandidatesPerPeer: 2 }), false);
+});
+
+test("graceful shutdown closes active WebSocket clients before disconnecting resources", async t => {
+  const harness = await openSignalingHarness();
+  t.after(() => harness.close());
+  const participant = await connect(harness.url, "shutdown-test");
+  let disconnected = false;
+
+  const result = await closeServersGracefully({
+    httpServer: harness.server,
+    webSocketServer: harness.webSocketServer,
+    disconnect: async () => { disconnected = true; },
+    timeoutMs: 100
+  });
+
+  assert.equal(result.forced, false);
+  if (participant.socket.readyState !== WebSocket.CLOSED) await once(participant.socket, "close");
+  assert.equal(participant.socket.readyState, WebSocket.CLOSED);
+  assert.equal(disconnected, true);
 });

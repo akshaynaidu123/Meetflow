@@ -1,3 +1,7 @@
+import { parseApiResponse } from "./api-response.js";
+import { filterMeetings } from "./meeting-list.js";
+import { queuePendingIceCandidate, takePendingIceCandidates, clearPendingIceCandidates } from "./ice-candidate-queue.js";
+
 const $ = (s, root=document) => root.querySelector(s);
 const $$ = (s, root=document) => [...root.querySelectorAll(s)];
 const runtimeConfig = window.MEETFLOW_RUNTIME_CONFIG || {};
@@ -13,7 +17,7 @@ function webSocketBase(){
 const hdVideoConstraints = {width:{ideal:1280},height:{ideal:720},frameRate:{ideal:30,max:30}};
 const state = {
   meeting: null, participantId: null, displayName: "Guest", ws: null,
-  localStream: null, screenStream: null, peers: new Map(), peerNames: new Map(),
+  localStream: null, screenStream: null, peers: new Map(), peerNames: new Map(), pendingIce: new Map(),
   muted: false, cameraOff: false, screenSharing: false, recorder: null,
   recordingChunks: [], recordingStarted: 0, recordingTimer: null, chat: [],
   joined: false, raisedHand: false, focus: false, mediaReady: false,
@@ -120,10 +124,8 @@ function setControlIcon(button, icon, label) {
   button.setAttribute("aria-label", label);
 }
 async function api(url, options={}) {
-  const res = await fetch(apiEndpoint(url),{headers:{"Content-Type":"application/json"},credentials:"include",...options});
-  const data = await res.json().catch(()=>({}));
-  if(!res.ok) throw new Error(data.detail || `Request failed (${res.status})`);
-  return data;
+  const res = await fetch(apiEndpoint(url),{headers:{"Content-Type":"application/json"},credentials:"include",cache:"no-store",...options});
+  return parseApiResponse(res);
 }
 function openModal(html){modalContent.innerHTML=html;backdrop.hidden=false;}
 function closeModal(){backdrop.hidden=true;modalContent.innerHTML="";}
@@ -191,7 +193,7 @@ async function createMeeting(){
   await new Promise(resolve=>setTimeout(resolve,Math.max(0,900-(performance.now()-startedAt))));
   hideMeetingLaunch();
   void loadMeetings();
-  enterLobby(m,"Guest");
+  await enterLobby(m,"Guest");
  }catch(e){hideMeetingLaunch();toast(`Couldn't start your meeting: ${e.message}`);}
  finally{
   state.startingMeeting=false;
@@ -214,13 +216,9 @@ let activeMeetingFilter="all";
 function renderMeetings(){
  const container=$("#meetingList");
  const query=$("#meetingSearch").value.trim().toLowerCase();
- const meetings=cachedMeetings.filter(meeting=>{
-  const matchesFilter=activeMeetingFilter==="all"||(activeMeetingFilter==="scheduled"?!!meeting.scheduled_at:!meeting.scheduled_at);
-  const searchable=[meeting.title,meeting.description,meeting.code].join(" ").toLowerCase();
-  return matchesFilter&&searchable.includes(query);
- });
- if(!query){
-  container.innerHTML=`<div class="empty-state"><b>Search your meetings</b><p>Enter a title, agenda, or meeting code to find a meeting.</p></div>`;
+ const meetings=filterMeetings(cachedMeetings,query,activeMeetingFilter);
+ if(!meetings.length&&!query&&cachedMeetings.length===0){
+  container.innerHTML=`<div class="empty-state"><b>No meetings yet</b><p>Create or schedule a meeting and it will appear here.</p></div>`;
   return;
  }
  if(!meetings.length){
@@ -380,7 +378,7 @@ function scheduleSocketReconnect(){
 }
 function clearRemotePeers(){
  for(const [peerId,pc] of state.peers){pc.close();$(`[data-peer="${CSS.escape(peerId)}"]`)?.remove();}
- state.peers.clear();state.peerNames.clear();renderPeople();
+ state.peers.clear();state.peerNames.clear();state.pendingIce.clear();renderPeople();
 }
 function connectMeetingSocket(){
  if(!state.joined||!state.meeting)return;
@@ -439,10 +437,16 @@ async function handleSignal(msg){
  if(msg.type==="peer-left"){removePeer(msg.peerId);return;}
  if(msg.type==="offer"){
   let pc=state.peers.get(msg.from);if(!pc)pc=await makePeer(msg.from,false);
-  try{await pc.setRemoteDescription(new RTCSessionDescription(msg.description));const answer=await pc.createAnswer();await pc.setLocalDescription(answer);sendSignal({type:"answer",target:msg.from,description:pc.localDescription});}catch(e){console.error(e);toast("Could not establish a peer connection.");}return;
+   try{await pc.setRemoteDescription(new RTCSessionDescription(msg.description));await flushPendingIce(msg.from,pc);const answer=await pc.createAnswer();await pc.setLocalDescription(answer);sendSignal({type:"answer",target:msg.from,description:pc.localDescription});}catch(e){console.error(e);toast("Could not establish a peer connection.");}return;
  }
- if(msg.type==="answer"){const pc=state.peers.get(msg.from);if(pc)try{await pc.setRemoteDescription(new RTCSessionDescription(msg.description));}catch(e){console.error(e);}return;}
- if(msg.type==="ice"){const pc=state.peers.get(msg.from);if(pc&&msg.candidate)try{await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));}catch(e){console.warn("ICE candidate ignored",e);}return;}
+  if(msg.type==="answer"){const pc=state.peers.get(msg.from);if(pc)try{await pc.setRemoteDescription(new RTCSessionDescription(msg.description));await flushPendingIce(msg.from,pc);}catch(e){console.error(e);}return;}
+  if(msg.type==="ice"){
+   if(!msg.candidate)return;
+   const pc=state.peers.get(msg.from);
+   if(!pc||!pc.remoteDescription){if(!queuePendingIceCandidate(state.pendingIce,msg.from,msg.candidate))console.warn("Pending ICE candidate queue limit reached.");return;}
+   try{await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));}catch(e){console.warn("ICE candidate ignored",e);}
+   return;
+  }
  if(msg.type==="chat"){appendChat(msg.name||"Guest",msg.message,msg.time,false);return;}
  if(msg.type==="state"){const tile=$(`[data-peer="${CSS.escape(msg.from)}"]`);if(tile){tile.querySelector(".tile-state").textContent=`${msg.muted?"Mic off":"Mic on"} · ${msg.cameraOff?"Camera off":"Camera on"}`;tile.dataset.name=msg.name||"Guest";}renderPeople();return;}
  if(msg.type==="reaction"){toast(`${msg.name||"A participant"} reacted ${msg.emoji||"👏"}`);return;}
@@ -467,6 +471,11 @@ async function makePeer(peerId,initiator){
  if(initiator){try{const offer=await pc.createOffer();await pc.setLocalDescription(offer);sendSignal({type:"offer",target:peerId,description:pc.localDescription});}catch(e){console.error(e);}}
  renderPeople();return pc;
 }
+async function flushPendingIce(peerId,pc){
+ for(const candidate of takePendingIceCandidates(state.pendingIce,peerId)){
+  try{await pc.addIceCandidate(new RTCIceCandidate(candidate));}catch(error){console.warn("Queued ICE candidate ignored.",error);}
+ }
+}
 function addVideoTile(id,name,stream,local){
  const old=$(`[data-peer="${CSS.escape(id)}"]`);if(old)old.remove();
  const tile=document.createElement("div");tile.className="video-tile";tile.dataset.peer=id;tile.dataset.name=name;
@@ -487,7 +496,7 @@ function setVideoStream(video,stream,fallback,notifyOnFailure=false){
   if(notifyOnFailure)toast("Camera is connected, but the preview could not play. Check browser playback permissions and retry the camera.");
  });
 }
-function removePeer(id){const pc=state.peers.get(id);if(pc){pc.close();state.peers.delete(id);}state.peerNames.delete(id);$(`[data-peer="${CSS.escape(id)}"]`)?.remove();renderPeople();}
+function removePeer(id){const pc=state.peers.get(id);if(pc){pc.close();state.peers.delete(id);}clearPendingIceCandidates(state.pendingIce,id);state.peerNames.delete(id);$(`[data-peer="${CSS.escape(id)}"]`)?.remove();renderPeople();}
 function renderPeople(){
  const entries=[{id:state.participantId,name:state.displayName,local:true},...Array.from(state.peers.keys()).map(id=>({id,name:state.peerNames.get(id)||"Guest",local:false}))];
  $("#peopleList").innerHTML=entries.map(p=>`<div class="person-row"><span class="person-avatar">${escapeHtml(p.name.charAt(0).toUpperCase())}</span><div>${escapeHtml(p.name)}${p.local?" (You)":""}<small>${p.local?"Meeting participant":"Connected participant"}</small></div></div>`).join("");
@@ -543,7 +552,7 @@ async function leaveMeeting(){
  sendSignal({type:"leave",name:state.displayName});
  state.intentionalDisconnect=true;state.joined=false;clearReconnectTimer();clearReconnectResetTimer();
  if(state.ws){const socket=state.ws;state.ws=null;socket.close();}
- for(const pc of state.peers.values())pc.close();state.peers.clear();
+  for(const pc of state.peers.values())pc.close();state.peers.clear();state.pendingIce.clear();
  state.localStream?.getTracks().forEach(t=>t.stop());state.localStream=null;
  state.screenStream?.getTracks().forEach(t=>t.stop());state.screenStream=null;
  meetingShell.hidden=true;meetingShell.classList.remove("focus-active","recording");document.body.style.overflow="";

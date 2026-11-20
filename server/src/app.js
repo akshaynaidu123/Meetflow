@@ -30,6 +30,10 @@ app.use(helmet({
   }
 }));
 app.use(createCorsMiddleware(config));
+app.use("/api", (_req, res, next) => {
+  res.setHeader("Cache-Control", "no-store");
+  next();
+});
 app.use(express.json({ limit: "32kb" }));
 app.use((req, _res, next) => {
   req.cookies = Object.fromEntries(String(req.headers.cookie || "").split(";").flatMap(item => {
@@ -53,7 +57,7 @@ app.get("/api/health", (_req, res) => {
     database: "mongodb",
     database_ready: databaseReady,
     max_room_participants: MAX_ROOM_PARTICIPANTS,
-    room_capacity_note: "Built for up to 100 participants per room with mesh-style WebRTC signaling."
+    room_capacity_note: "The signaling admission limit is 100; peer-to-peer media capacity depends on participant devices and network conditions."
   });
 });
 app.use("/api/auth", authRouter);
@@ -173,6 +177,12 @@ app.get("*splat", (req, res, next) => {
 
 app.use((error, _req, res, _next) => {
   if (res.headersSent) return;
+  if (error?.type === "entity.parse.failed") {
+    return res.status(400).json({ detail: "Request body must be valid JSON." });
+  }
+  if (error?.type === "entity.too.large") {
+    return res.status(413).json({ detail: "Request body is too large." });
+  }
   if (error?.name === "ValidationError" || error?.name === "CastError") {
     return res.status(422).json({ detail: "The submitted data is invalid." });
   }

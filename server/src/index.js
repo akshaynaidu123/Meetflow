@@ -8,6 +8,7 @@ import { connectToDatabase } from "./database.js";
 import { Meeting, User } from "./models.js";
 import { verifySessionToken } from "./security.js";
 import { attachRoomSignaling } from "./signaling.js";
+import { closeServersGracefully } from "./lifecycle.js";
 
 const server = createServer(app);
 const webSocketServer = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
@@ -89,10 +90,20 @@ start().catch(error => {
   process.exitCode = 1;
 });
 
+let shutdownPromise;
 function shutdown() {
-  webSocketServer.close();
-  server.close(() => {
-    void mongoose.disconnect().finally(() => process.exit(0));
+  if (shutdownPromise) return;
+  shutdownPromise = closeServersGracefully({
+    httpServer: server,
+    webSocketServer,
+    disconnect: () => mongoose.disconnect()
+  });
+  shutdownPromise.then(({ forced }) => {
+    if (forced) console.warn("Connections were forcibly closed after the graceful shutdown timeout.");
+    process.exit(0);
+  }).catch(error => {
+    console.error("Graceful shutdown failed:", error?.name || "Error");
+    process.exit(1);
   });
 }
 

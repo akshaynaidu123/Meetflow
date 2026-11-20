@@ -124,7 +124,7 @@ def health():
         "app": "Meetflow",
         "database": "sqlite",
         "max_room_participants": MAX_ROOM_PARTICIPANTS,
-        "room_capacity_note": "Built for up to 100 participants per room with mesh-style WebRTC signaling.",
+        "room_capacity_note": "The room admission limit is 100; peer-to-peer media capacity depends on participant devices and network conditions.",
     }
 
 

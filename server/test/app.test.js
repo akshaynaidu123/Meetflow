@@ -33,9 +33,35 @@ test("health reports MongoDB readiness without leaking configuration", async t =
   assert.equal(body.status, "degraded");
   assert.equal(body.database, "mongodb");
   assert.equal(body.database_ready, false);
+  assert.match(body.room_capacity_note, /admission limit is 100/);
+  assert.doesNotMatch(body.room_capacity_note, /built for up to 100 participants/i);
   assert.equal("mongoUri" in body, false);
   assert.equal("JWT_SECRET" in body, false);
   assert.equal("OTP_SECRET" in body, false);
+});
+
+test("meeting API requires authentication and marks private responses non-cacheable", async t => {
+  const harness = await openAppHarness();
+  t.after(() => harness.close());
+
+  const response = await fetch(`${harness.baseUrl}/api/meetings`);
+  assert.equal(response.status, 401);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await response.json(), { detail: "Please sign in to continue." });
+});
+
+test("invalid JSON API bodies return a non-cacheable 400 response", async t => {
+  const harness = await openAppHarness();
+  t.after(() => harness.close());
+
+  const response = await fetch(`${harness.baseUrl}/api/meetings`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{"
+  });
+  assert.equal(response.status, 400);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await response.json(), { detail: "Request body must be valid JSON." });
 });
 
 test("meeting runtime configuration is no-store and contains only public origins", async t => {
@@ -49,4 +75,15 @@ test("meeting runtime configuration is no-store and contains only public origins
   assert.match(body, /apiBaseUrl/);
   assert.match(body, /webSocketUrl/);
   assert.doesNotMatch(body, /MONGODB_URI|JWT_SECRET|OTP_SECRET|SMTP_PASSWORD|GOOGLE_CLIENT_SECRET/);
+});
+
+test("Render serves the meeting ES modules with JavaScript content types", async t => {
+  const harness = await openAppHarness();
+  t.after(() => harness.close());
+
+  for (const asset of ["app.js", "api-response.js", "meeting-list.js", "ice-candidate-queue.js"]) {
+    const response = await fetch(`${harness.baseUrl}/static/${asset}`);
+    assert.equal(response.status, 200, asset);
+    assert.match(response.headers.get("content-type"), /javascript/i, asset);
+  }
 });

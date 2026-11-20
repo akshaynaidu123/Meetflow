@@ -20,13 +20,13 @@ Meetflow is a MERN meeting app with password and Google sign-in, email verificat
    ```
 
 5. Add your SMTP host, port, username, password, and verified sender address to the `SMTP_*` variables.
-6. To enable Google sign-in, create an OAuth 2.0 Web application client in Google Cloud, set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`, and add `http://127.0.0.1:5173/api/auth/google/callback` as an authorized redirect URI. For another frontend origin, set `GOOGLE_REDIRECT_URI` to that origin plus `/api/auth/google/callback`; it must match the Google Cloud configuration exactly.
-7. Double-click `start.bat`, or run `npm install` and `npm run dev`.
+6. To enable Google sign-in, create an OAuth 2.0 Web application client in Google Cloud and set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. For local development, add `http://127.0.0.1:5173/api/auth/google/callback` as an authorized redirect URI. In production, set `GOOGLE_REDIRECT_URI` to the backend origin plus `/api/auth/google/callback` (the Render domain), and register that exact URI in Google Cloud; the callback is served by Express, not the Vercel frontend.
+7. Double-click `start.bat`, or run `npm ci` and `npm run dev`.
 8. Open the local frontend URL printed by Vite (usually http://127.0.0.1:5173 unless that port is already in use).
 
 The development server serves the React authentication pages on the Vite port and the Express API on the port defined by `PORT` (default 8000). If a port is already occupied, set `PORT` and `VITE_PORT` in `.env` before starting the app. For a production build, run `npm run build`, then `npm start`; Express serves the built React app and meeting UI on the configured port.
 
-For email, port 465 uses TLS and port 587 uses STARTTLS. OTP sending returns a configuration error when SMTP settings are missing; verification codes are never printed to logs or returned by the API.
+For email, port 465 uses TLS and port 587 uses STARTTLS. OTP sending returns a configuration error when SMTP settings are missing; verification codes are never printed to logs or returned by the API. Render Free web services block outbound SMTP ports 25, 465, and 587, so the Gmail SMTP configuration cannot deliver email from a Free Render backend ([Render Free service limitations](https://render.com/docs/free)). Use a paid Render service or integrate a transactional email provider over HTTPS before enabling deployed email flows.
 
 ## Authentication and account safety
 
@@ -70,6 +70,8 @@ The repository includes a Render Blueprint in `render.yaml`. Create the Node web
 
 Set `CLIENT_ORIGIN` to the primary public Vercel frontend origin (HTTPS, no path). Add any Preview frontend origin that needs authenticated access to the comma-separated `CLIENT_ORIGINS` list using exact HTTPS origins; wildcard domains are rejected. Configure `MONGODB_URI`, separate generated `JWT_SECRET`/`OTP_SECRET`, and the SMTP values in Render. Set `VITE_WS_URL` to the Render service's WSS origin if overriding the default. Set `GOOGLE_REDIRECT_URI` to `https://<render-service-domain>/api/auth/google/callback` and register that exact URL in the Google OAuth client's authorized redirect URIs. Configure the Google client ID and secret in Render. Google login stores a validated frontend return origin through the callback and redirects only to `CLIENT_ORIGIN` or an exact `CLIENT_ORIGINS` entry.
 
+Render Free blocks outbound TCP traffic to SMTP ports 25, 465, and 587. The existing Nodemailer service therefore requires a paid Render plan for Gmail SMTP. For a Free backend, keep email-dependent registration/reset flows unavailable until an HTTPS transactional email provider is selected and integrated; do not bypass OTP verification.
+
 The Render service runs Express, MongoDB-backed API routes, the meeting page, and WebSocket signaling. The browser sends API requests directly to the Render origin. Credentialed CORS and secure cross-site cookies are enabled for the exact configured frontend origin. Keep the service single-instance while the room registry is held in process memory.
 
 ## Troubleshooting
@@ -78,4 +80,4 @@ The Render service runs Express, MongoDB-backed API routes, the meeting page, an
 - **Email code is not sent:** verify the SMTP server, TLS port, credentials, and sender address.
 - **Camera/microphone unavailable:** use a supported browser, allow device permissions, and close other apps using the camera.
 - **Remote video cannot connect:** confirm both accounts are using the same invite, check the browser console, and configure TURN if needed.
-- **Node cannot find a dependency:** run `npm install`.
+- **Node cannot find a dependency:** run `npm ci` from the repository root.
