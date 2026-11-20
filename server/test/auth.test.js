@@ -17,7 +17,9 @@ function makeModels() {
   let nextId = 0;
   const UserModel = {
     async findOne(query) {
-      return users.find(user => Object.entries(query).every(([key, value]) => user[key] === value)) || null;
+      const matches = (user, condition) => Object.entries(condition).every(([key, value]) => user[key] === value);
+      if (query.$or) return users.find(user => query.$or.some(condition => matches(user, condition))) || null;
+      return users.find(user => matches(user, query)) || null;
     },
     async create(data) {
       const user = { _id: `user-${users.length + 1}`, ...data };
@@ -92,7 +94,7 @@ function makeModels() {
   return { UserModel, OtpModel, ResetModel, users, challenges, resets };
 }
 
-async function openHarness(deliverOtp, deliverPasswordReset) {
+async function openHarness(deliverOtp, deliverPasswordReset, oauthClient) {
   const { createServer } = await import("node:http");
   const express = (await import("express")).default;
   const models = makeModels();
@@ -105,7 +107,7 @@ async function openHarness(deliverOtp, deliverPasswordReset) {
     }));
     next();
   });
-  app.use(createAuthRouter({ ...models, deliverOtp, deliverPasswordReset }));
+  app.use(createAuthRouter({ ...models, deliverOtp, deliverPasswordReset, oauthClient }));
   const server = createServer(app);
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
@@ -124,6 +126,41 @@ async function post(baseUrl, route, body) {
   });
 }
 
+function makeGoogleOAuthClient(profile) {
+  let state;
+  return {
+    get issuedState() { return state; },
+    generateAuthUrl(options) {
+      state = options.state;
+      return `https://accounts.google.com/o/oauth2/v2/auth?state=${encodeURIComponent(state)}`;
+    },
+    async getToken(code) {
+      assert.equal(code, "mock-google-code");
+      return { tokens: { id_token: "mock-google-id-token" } };
+    },
+    async verifyIdToken({ idToken }) {
+      assert.equal(idToken, "mock-google-id-token");
+      return { getPayload: () => profile };
+    }
+  };
+}
+
+async function completeGoogleCallback(harness, oauthClient) {
+  const started = await fetch(`${harness.baseUrl}/google`, { redirect: "manual" });
+  assert.equal(started.status, 302);
+  assert.equal(new URL(started.headers.get("location")).searchParams.get("state"), oauthClient.issuedState);
+  const stateCookie = started.headers.getSetCookie().find(cookie => cookie.startsWith("meetflow_oauth_state="));
+  assert.ok(stateCookie);
+  const callbackUrl = new URL(`${harness.baseUrl}/google/callback`);
+  callbackUrl.searchParams.set("state", oauthClient.issuedState);
+  callbackUrl.searchParams.set("code", "mock-google-code");
+  const callback = await fetch(callbackUrl, {
+    headers: { cookie: stateCookie.split(";", 1)[0] },
+    redirect: "manual"
+  });
+  return callback;
+}
+
 test("normalizes email addresses", () => {
   assert.equal(security.normalizeEmail("  NAVYA@Example.com "), "navya@example.com");
   assert.throws(() => security.normalizeEmail("not-an-email"), /valid email address/);
@@ -135,6 +172,58 @@ test("session tokens reject invalid signatures and expire", () => {
   assert.equal(security.verifySessionToken(token, process.env.JWT_SECRET, now)?.sub, "user-1");
   assert.equal(security.verifySessionToken(token, "a-different-secret-which-is-long-enough", now), null);
   assert.equal(security.verifySessionToken(token, process.env.JWT_SECRET, now + 8 * 24 * 60 * 60 * 1000), null);
+});
+
+test("Google OAuth creates a first-time account and issues the normal Meetflow session", async t => {
+  const profile = {
+    sub: "google-new-user",
+    email: "google.new@example.com",
+    email_verified: true,
+    name: "Google New User"
+  };
+  const oauthClient = makeGoogleOAuthClient(profile);
+  const harness = await openHarness(undefined, undefined, oauthClient);
+  t.after(() => closeHarness(harness));
+
+  const callback = await completeGoogleCallback(harness, oauthClient);
+  assert.equal(callback.status, 302);
+  assert.equal(new URL(callback.headers.get("location")).pathname, "/welcome");
+  assert.equal(harness.users.length, 1);
+  assert.equal(harness.users[0].email, profile.email);
+  assert.equal(harness.users[0].googleId, profile.sub);
+  const sessionCookie = callback.headers.getSetCookie().find(cookie => cookie.startsWith("meetflow_session="));
+  assert.match(sessionCookie, /HttpOnly/i);
+  const token = sessionCookie.match(/meetflow_session=([^;]+)/)?.[1];
+  assert.equal(security.verifySessionToken(token, process.env.JWT_SECRET)?.sub, harness.users[0]._id);
+});
+
+test("Google OAuth logs into an existing Google account without creating a duplicate", async t => {
+  const profile = {
+    sub: "google-existing-user",
+    email: "google.existing@example.com",
+    email_verified: true,
+    name: "Google Existing User"
+  };
+  const oauthClient = makeGoogleOAuthClient(profile);
+  const harness = await openHarness(undefined, undefined, oauthClient);
+  t.after(() => closeHarness(harness));
+  const existing = await harness.UserModel.create({
+    displayName: profile.name,
+    email: profile.email,
+    googleId: profile.sub,
+    verifiedAt: new Date()
+  });
+
+  const callback = await completeGoogleCallback(harness, oauthClient);
+  assert.equal(callback.status, 302);
+  const destination = new URL(callback.headers.get("location"));
+  assert.equal(destination.pathname, "/welcome");
+  assert.equal(destination.searchParams.get("returning"), "1");
+  assert.equal(destination.searchParams.get("next"), "/meetings");
+  assert.equal(harness.users.length, 1);
+  const sessionCookie = callback.headers.getSetCookie().find(cookie => cookie.startsWith("meetflow_session="));
+  const token = sessionCookie?.match(/meetflow_session=([^;]+)/)?.[1];
+  assert.equal(security.verifySessionToken(token, process.env.JWT_SECRET)?.sub, existing._id);
 });
 
 test("registration sends an OTP without exposing it and verifies before creating an account", async t => {
@@ -150,6 +239,8 @@ test("registration sends an OTP without exposing it and verifies before creating
   assert.equal("code" in requestBody, false);
   assert.equal(sent.identity, "alex@example.com");
   assert.equal(harness.users.length, 0);
+  const challenge = harness.challenges.get("alex@example.com:register");
+  assert.ok(challenge.expiresAt.getTime() - challenge.sentAt.getTime() <= 5 * 60 * 1000);
 
   const wrongCode = sent.code === "000000" ? "000001" : "000000";
   const incorrect = await post(harness.baseUrl, "/verify-otp", {
@@ -167,6 +258,33 @@ test("registration sends an OTP without exposing it and verifies before creating
   assert.equal((await verified.json()).user.displayName, "Alex");
   assert.equal(harness.users.length, 1);
   assert.equal(harness.users[0].email, "alex@example.com");
+});
+
+test("expired OTPs are rejected and duplicate registration does not send another code", async t => {
+  let deliveryCount = 0;
+  const harness = await openHarness(async () => { deliveryCount++; });
+  t.after(() => closeHarness(harness));
+
+  await harness.UserModel.create({ displayName: "Alex", email: "alex@example.com", verifiedAt: new Date() });
+  const duplicate = await post(harness.baseUrl, "/request-otp", {
+    intent: "register", identifier: "alex@example.com", displayName: "Alex"
+  });
+  assert.equal(duplicate.status, 409);
+  assert.equal(deliveryCount, 0);
+
+  await harness.UserModel.findOneAndUpdate({ email: "alex@example.com" }, { $set: { email: "other@example.com" } });
+  const request = await post(harness.baseUrl, "/request-otp", {
+    intent: "register", identifier: "alex@example.com", displayName: "Alex"
+  });
+  assert.equal(request.status, 200);
+  const challenge = harness.challenges.get("alex@example.com:register");
+  challenge.sentAt = new Date(Date.now() - 5 * 60 * 1000 - 1000);
+  const expired = await post(harness.baseUrl, "/verify-otp", {
+    intent: "register", identifier: "alex@example.com", code: "123456"
+  });
+  assert.equal(expired.status, 400);
+  assert.match((await expired.json()).detail, /expired|no longer valid/i);
+  assert.equal(harness.users.length, 1);
 });
 
 test("OTP attempts are capped and provider failures are explicit", async t => {

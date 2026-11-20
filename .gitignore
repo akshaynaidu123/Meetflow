@@ -1,5 +1,27 @@
+# Node.js dependencies
 node_modules/
+
+# Python environments and generated caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local credentials
 .env
 .env.*
 !.env.example
+
+# Build output
 dist/
+
+# Local recordings and uploads; keep the directory placeholder
+/recordings/*
+!/recordings/.gitkeep
+/uploads/
+
+# Local SQLite exports
+/data/*.db
+/data/*.sqlite
+/data/*.sqlite3

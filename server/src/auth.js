@@ -126,7 +126,7 @@ router.post("/request-otp", authRateLimit, async (req, res, next) => {
     const passwordHash = password === undefined ? existing?.passwordHash : await hashPassword(password);
     await OtpModel.findOneAndUpdate(
       { identity, intent },
-      { $set: { codeHash, displayName: name, passwordHash, attempts: 0, sendCount: sendCount + 1, windowStarted, sentAt: now, expiresAt: new Date(now.getTime() + OTP_WINDOW_MS) } },
+      { $set: { codeHash, displayName: name, passwordHash, attempts: 0, sendCount: sendCount + 1, windowStarted, sentAt: now, expiresAt: new Date(now.getTime() + OTP_LIFETIME_MS) } },
       { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true }
     );
     try {

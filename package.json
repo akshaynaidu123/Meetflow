@@ -9,6 +9,7 @@
     "dev:client": "vite --host 127.0.0.1",
     "build": "vite build",
     "start": "node server/src/index.js",
+    "verify:smtp": "node server/scripts/verify-smtp.js",
     "test": "node --test server/test/*.test.js"
   },
   "dependencies": {
