@@ -22,6 +22,11 @@ function parseOrigin(value, name, protocols) {
   return parsed.origin;
 }
 
+function isLoopbackHostname(hostname) {
+  const host = String(hostname ?? "").toLowerCase();
+  return host === "localhost" || host.endsWith(".localhost") || host === "::1" || host === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(host);
+}
+
 export function normalizeApiBaseUrl(value) {
   return parseOrigin(value, "VITE_API_BASE_URL", ["http:", "https:"]);
 }
@@ -34,7 +39,51 @@ export function validateApiBaseUrlForBuild(value, { isVercelBuild = false } = {}
   if (isVercelBuild && !apiBaseUrl.startsWith("https://")) {
     throw new Error("VITE_API_BASE_URL must use HTTPS for Vercel builds.");
   }
+  if (isVercelBuild && isLoopbackHostname(new URL(apiBaseUrl).hostname)) {
+    throw new Error("VITE_API_BASE_URL must use a public backend origin, not a loopback host.");
+  }
   return apiBaseUrl;
+}
+
+export function googleAuthUrl(apiBaseUrl, pageOrigin) {
+  const page = new URL(pageOrigin);
+  const path = apiUrlForPage("/api/auth/google", apiBaseUrl, page.hostname);
+  const loginUrl = new URL(path, page.origin);
+  loginUrl.searchParams.set("return_origin", page.origin);
+  return loginUrl.toString();
+}
+
+export function resolveGoogleRedirectUri(configuredValue, clientOrigin, {
+  isProduction = false,
+  googleEnabled = true
+} = {}) {
+  const configured = String(configuredValue ?? "").trim();
+  if (isProduction && googleEnabled && !configured) {
+    throw new Error("GOOGLE_REDIRECT_URI must be explicitly set to the production backend callback URL.");
+  }
+
+  const fallbackOrigin = parseOrigin(clientOrigin, "CLIENT_ORIGIN", ["http:", "https:"]);
+  const candidate = configured || `${fallbackOrigin}/api/auth/google/callback`;
+  let redirectUrl;
+  try {
+    redirectUrl = new URL(candidate);
+  } catch {
+    throw new Error("GOOGLE_REDIRECT_URI must be a valid absolute HTTP(S) URL.");
+  }
+
+  const loopback = isLoopbackHostname(redirectUrl.hostname);
+  if (
+    !["http:", "https:"].includes(redirectUrl.protocol) ||
+    redirectUrl.username ||
+    redirectUrl.password ||
+    redirectUrl.pathname !== "/api/auth/google/callback" ||
+    redirectUrl.search ||
+    redirectUrl.hash ||
+    (isProduction && (redirectUrl.protocol !== "https:" || loopback))
+  ) {
+    throw new Error("GOOGLE_REDIRECT_URI must be the exact production backend callback URL; production requires a public HTTPS origin.");
+  }
+  return redirectUrl.toString();
 }
 
 export function normalizeWebSocketBaseUrl(value, apiBaseUrl = "", page = {}) {

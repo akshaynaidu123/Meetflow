@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { apiUrl, apiUrlForPage, createRuntimeConfig, meetingWebSocketUrl, validateApiBaseUrlForBuild } from "../../shared/runtime-config.js";
+import { apiUrl, apiUrlForPage, createRuntimeConfig, googleAuthUrl, meetingWebSocketUrl, resolveGoogleRedirectUri, validateApiBaseUrlForBuild } from "../../shared/runtime-config.js";
 import { parseApiResponse } from "../../shared/api-response.js";
 import { createCorsMiddleware } from "../src/cors.js";
 
@@ -26,6 +26,8 @@ test("Vercel builds fail safely when the backend origin is missing or insecure",
   assert.equal(validateApiBaseUrlForBuild("https://api.example.com", { isVercelBuild: true }), "https://api.example.com");
   assert.throws(() => validateApiBaseUrlForBuild("", { isVercelBuild: true }), /VITE_API_BASE_URL must be set/);
   assert.throws(() => validateApiBaseUrlForBuild("http://api.example.com", { isVercelBuild: true }), /must use HTTPS/);
+  assert.throws(() => validateApiBaseUrlForBuild("https://127.0.0.1:8000", { isVercelBuild: true }), /public backend origin/);
+  assert.throws(() => validateApiBaseUrlForBuild("https://localhost:8000", { isVercelBuild: true }), /public backend origin/);
 });
 
 test("API URL selection keeps Vite proxy paths local and refuses Vercel same-origin fallbacks", () => {
@@ -42,6 +44,49 @@ test("API URL selection keeps Vite proxy paths local and refuses Vercel same-ori
     () => apiUrlForPage("/api/auth/me", "http://api.example.com", "meetflow-preview.vercel.app"),
     /must use HTTPS/
   );
+});
+
+test("hosted Google Sign-In starts directly on the configured Render backend", () => {
+  const url = new URL(googleAuthUrl(
+    "https://meetflow-ueqh.onrender.com",
+    "https://meetflow-eta-indol.vercel.app"
+  ));
+  assert.equal(url.origin, "https://meetflow-ueqh.onrender.com");
+  assert.equal(url.pathname, "/api/auth/google");
+  assert.equal(url.searchParams.get("return_origin"), "https://meetflow-eta-indol.vercel.app");
+  assert.equal(/127\.0\.0\.1|localhost/i.test(url.toString()), false);
+
+  assert.throws(
+    () => googleAuthUrl("", "https://meetflow-eta-indol.vercel.app"),
+    /VITE_API_BASE_URL is missing/
+  );
+
+  const local = new URL(googleAuthUrl("", "http://127.0.0.1:5173"));
+  assert.equal(local.href, "http://127.0.0.1:5173/api/auth/google?return_origin=http%3A%2F%2F127.0.0.1%3A5173");
+});
+
+test("production Google callback requires the configured public backend URI and keeps local dev fallback", () => {
+  const productionCallback = "https://meetflow-ueqh.onrender.com/api/auth/google/callback";
+  assert.equal(resolveGoogleRedirectUri(productionCallback, "https://meetflow-eta-indol.vercel.app", {
+    isProduction: true,
+    googleEnabled: true
+  }), productionCallback);
+  assert.throws(() => resolveGoogleRedirectUri("", "https://meetflow-eta-indol.vercel.app", {
+    isProduction: true,
+    googleEnabled: true
+  }), /must be explicitly set/);
+  assert.throws(() => resolveGoogleRedirectUri("http://127.0.0.1:5173/api/auth/google/callback", "https://meetflow-eta-indol.vercel.app", {
+    isProduction: true,
+    googleEnabled: true
+  }), /public HTTPS origin/);
+  assert.throws(() => resolveGoogleRedirectUri("https://localhost/api/auth/google/callback", "https://meetflow-eta-indol.vercel.app", {
+    isProduction: true,
+    googleEnabled: true
+  }), /public HTTPS origin/);
+  assert.equal(resolveGoogleRedirectUri("", "http://127.0.0.1:5173", {
+    isProduction: false,
+    googleEnabled: true
+  }), "http://127.0.0.1:5173/api/auth/google/callback");
 });
 
 test("API response parsing rejects HTML SPA fallbacks and preserves JSON auth errors", async () => {

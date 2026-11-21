@@ -1,6 +1,6 @@
 import dotenv from "dotenv";
 import { fileURLToPath } from "node:url";
-import { normalizeApiBaseUrl, normalizeWebSocketBaseUrl } from "../../shared/runtime-config.js";
+import { normalizeApiBaseUrl, normalizeWebSocketBaseUrl, resolveGoogleRedirectUri } from "../../shared/runtime-config.js";
 
 const rootEnvPath = fileURLToPath(new URL("../../.env", import.meta.url));
 const { parsed: rootEnv = {} } = process.env.NODE_ENV === "test"
@@ -98,27 +98,10 @@ if (Boolean(googleClientId) !== Boolean(googleClientSecret)) {
   throw new Error("Configure both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET, or leave both unset.");
 }
 const configuredGoogleRedirectUri = envValue("GOOGLE_REDIRECT_URI");
-if (nodeEnv === "production" && googleClientId && !configuredGoogleRedirectUri) {
-  throw new Error("GOOGLE_REDIRECT_URI must be set to the production backend callback URL.");
-}
-const googleRedirectUri = configuredGoogleRedirectUri || `${clientOrigin}/api/auth/google/callback`;
-let googleRedirectUrl;
-try {
-  googleRedirectUrl = new URL(googleRedirectUri);
-} catch {
-  throw new Error("GOOGLE_REDIRECT_URI must be a valid absolute HTTP(S) URL.");
-}
-if (
-  !["http:", "https:"].includes(googleRedirectUrl.protocol) ||
-  googleRedirectUrl.username ||
-  googleRedirectUrl.password ||
-  googleRedirectUrl.pathname !== "/api/auth/google/callback" ||
-  googleRedirectUrl.search ||
-  googleRedirectUrl.hash ||
-  (nodeEnv === "production" && googleRedirectUrl.protocol !== "https:")
-) {
-  throw new Error("GOOGLE_REDIRECT_URI must be the exact /api/auth/google/callback URL; production requires HTTPS.");
-}
+const googleRedirectUri = resolveGoogleRedirectUri(configuredGoogleRedirectUri, clientOrigin, {
+  isProduction: nodeEnv === "production",
+  googleEnabled: Boolean(googleClientId)
+});
 const smtpPortValue = envValue("SMTP_PORT");
 const port = Number(envValue("PORT") || 8000);
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -137,7 +120,7 @@ export const config = Object.freeze({
   webSocketUrl,
   googleClientId,
   googleClientSecret,
-  googleRedirectUri: googleRedirectUrl.toString(),
+  googleRedirectUri,
   smtp: Object.freeze({
     host: envValue("SMTP_HOST"),
     port: smtpPortValue ? Number(smtpPortValue) : 0,

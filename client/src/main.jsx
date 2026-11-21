@@ -4,7 +4,7 @@ import {
   ArrowLeft, ArrowRight, AudioLines, Check, Eye, EyeOff, LockKeyhole, Mail,
   MessageCircle, ShieldCheck, Sparkles, Users, Video
 } from "lucide-react";
-import { apiUrl, apiUrlForPage, normalizeApiBaseUrl } from "../../shared/runtime-config.js";
+import { apiUrl, apiUrlForPage, googleAuthUrl, normalizeApiBaseUrl } from "../../shared/runtime-config.js";
 import { parseApiResponse } from "../../shared/api-response.js";
 import "./style.css";
 
@@ -145,9 +145,7 @@ function PasswordField({ label, value, onChange, autoComplete, placeholder, visi
 function GoogleButton() {
   let href;
   try {
-    const loginUrl = new URL(apiUrlForPage("/api/auth/google", apiBaseUrl, location.hostname), location.href);
-    loginUrl.searchParams.set("return_origin", location.origin);
-    href = loginUrl.toString();
+    href = googleAuthUrl(apiBaseUrl, location.origin);
   } catch {
     href = undefined;
   }
