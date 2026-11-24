@@ -7,9 +7,9 @@ try {
   console.log("SMTP connection and authentication verified.");
   if (sendTestEmail) {
     await sendConfiguredTestEmail();
-    console.log("One test email was submitted to the configured SMTP_TEST_TO recipient.");
+    console.log("One test email was submitted to the configured test recipient.");
   } else {
-    console.log("No email was sent. Set SMTP_TEST_TO and pass --send-test-email to send one test message.");
+    console.log("No email was sent. Set EMAIL_TEST_TO (or legacy SMTP_TEST_TO) and pass --send-test-email to send one test message.");
   }
 } catch (error) {
   const code = error?.code || error?.name || "unknown";

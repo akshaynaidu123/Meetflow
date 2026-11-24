@@ -6,7 +6,7 @@ Meetflow is a MERN meeting app with password and Google sign-in, email verificat
 
 - Node.js 20 or newer
 - A MongoDB database (local or MongoDB Atlas)
-- An SMTP account for email codes
+- An email provider for verification and password-reset messages (SMTP locally, or a supported HTTPS provider)
 
 ## Configure and run on Windows
 
@@ -19,25 +19,34 @@ Meetflow is a MERN meeting app with password and Google sign-in, email verificat
    node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
    ```
 
-5. Add your SMTP host, port, username, password, and verified sender address to the `SMTP_*` variables.
-6. To enable Google sign-in, create an OAuth 2.0 Web application client in Google Cloud, set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`, and add `http://127.0.0.1:5173/api/auth/google/callback` as an authorized redirect URI. For another frontend origin, set `GOOGLE_REDIRECT_URI` to that origin plus `/api/auth/google/callback`; it must match the Google Cloud configuration exactly.
-7. Double-click `start.bat`, or run `npm install` and `npm run dev`.
+5. For local development, add your SMTP host, port, username, password, and verified sender address to the `SMTP_*` variables. For Render Free, use the optional HTTPS email API configuration described below.
+6. To enable Google sign-in, create an OAuth 2.0 Web application client in Google Cloud and set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. For local development, add `http://127.0.0.1:5173/api/auth/google/callback` as an authorized redirect URI. In production, set `GOOGLE_REDIRECT_URI` to the backend origin plus `/api/auth/google/callback` (the Render domain), and register that exact URI in Google Cloud; the callback is served by Express, not the Vercel frontend.
+7. Double-click `start.bat`, or run `npm ci` and `npm run dev`.
 8. Open the local frontend URL printed by Vite (usually http://127.0.0.1:5173 unless that port is already in use).
 
 The development server serves the React authentication pages on the Vite port and the Express API on the port defined by `PORT` (default 8000). If a port is already occupied, set `PORT` and `VITE_PORT` in `.env` before starting the app. For a production build, run `npm run build`, then `npm start`; Express serves the built React app and meeting UI on the configured port.
 
-For email, port 465 uses TLS and port 587 uses STARTTLS. OTP sending returns a configuration error when SMTP settings are missing; verification codes are never printed to logs or returned by the API.
+For email, port 465 uses TLS and port 587 uses STARTTLS. OTP sending returns an error when delivery is not configured or the provider rejects the message; verification codes are never printed to logs or returned by the API. Render Free web services block outbound SMTP ports 25, 465, and 587 ([Render Free service limitations](https://render.com/docs/free)), so Gmail SMTP cannot deliver from a Free Render backend. The backend supports an optional [Resend HTTPS API](https://resend.com/features/email-api) adapter: verify a sender domain with the provider, then set `EMAIL_PROVIDER=resend`, `RESEND_API_KEY`, and `RESEND_FROM` on the backend. Keep the API key server-side. To send one explicitly authorized test message, set `EMAIL_TEST_TO` to an address you control and run `npm run verify:email -- --send-test-email`; without that flag, the command sends nothing. Provider setup and a mocked test do not prove real delivery; check the recipient inbox before enabling a live registration flow.
 
 ## Authentication and account safety
 
 - New password accounts are only created after a one-time email verification code is confirmed. Passwords are stored as salted scrypt hashes, never as plain text.
 - Existing passwordless accounts can continue signing in with a one-time 6-digit email code. They can set a password using the emailed reset flow.
 - Google sign-in uses Google's OpenID Connect ID token verification and requires `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
-- Password reset links are single-use, expire after 30 minutes, and are delivered through the configured SMTP provider.
+- Password reset links are single-use, expire after 30 minutes, and are delivered through the configured email provider.
 - Codes expire after 5 minutes, are stored as keyed hashes, and allow at most 5 verification attempts.
 - Requests have resend cooldowns, contact-level send limits, and IP-based rate limits.
-- Sessions use a signed, HTTP-only, same-site cookie that expires after 7 days, or 24 hours when “Remember me” is unchecked.
+- Registration requires accepting the terms before an email code is sent. Password sign-in is limited to verified password accounts; Google-only accounts are never assigned a password during login.
+- Sessions use a signed, HTTP-only cookie that expires after 7 days, or 24 hours when “Remember me” is unchecked. Cookies use `SameSite=Lax` locally and `SameSite=None; Secure` in production so the Vercel frontend can authenticate to a separate Render origin; production API access is restricted to the exact configured frontend origin.
 - Email addresses are unique and must be verified before an account is created.
+
+## Profile and account settings
+
+Open **Profile** in the meeting workspace to edit your display name, review your email and sign-in methods, change an email password, and sign out. Email changes are not exposed without a separate verified flow. Password changes require the current password, and password reset remains a single-use emailed link. Google-only accounts can use the verified password-reset flow to set an email password without changing their Google link.
+
+Profile APIs are protected by the existing session cookie: `GET /api/profile`, `PATCH /api/profile` (display name only), `POST /api/profile/password/change`, `POST /api/profile/avatar`, and `DELETE /api/profile/avatar`. Password change and reset do not revoke other already-issued stateless session cookies; users should sign out on other devices if they suspect a session is exposed.
+
+Photo upload accepts JPEG, PNG, and WebP up to 5 MB and verifies the file signature. The default avatar works without extra services. Permanent photos use signed server-side Cloudinary requests; configure `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET` on the backend only. The API secret is never sent to the browser. Without all three settings, photo upload and removal are unavailable and no temporary local file is stored. Configure those values in Render for hosted accounts; add the same names to a local `.env` only if you use local Cloudinary storage. Existing users need no database migration.
 
 ## Video meetings
 
@@ -58,25 +67,21 @@ The existing Python test suite for the original FastAPI backend remains availabl
 
 ## Deploying on Vercel
 
-The repository includes a Vercel configuration that builds the Vite client from `client/dist`, routes API, static meeting assets, and `/meetings` requests to the Node.js function, and sends client-side routes such as `/forgot-password` to the React app. Configure these Vercel environment variables for the Production, Preview, and Development environments as needed:
+Vercel hosts the React/Vite frontend only. The Vercel build uses `npm ci`, `npm run build`, and `client/dist`. SPA paths such as `/forgot-password` fall back to the React entry point. API paths are not handled by a Vercel function.
 
-- `MONGODB_URI`
-- `JWT_SECRET` and `OTP_SECRET` (each at least 32 characters and different)
-- `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, and `SMTP_FROM` for email verification
-- `CLIENT_ORIGIN` set to the public HTTPS production URL, especially when using a custom domain. If unset, the app uses Vercel's production URL.
-- `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` for Google sign-in; register `<CLIENT_ORIGIN>/api/auth/google/callback` as an authorized redirect URI in Google Cloud and set the same value in `GOOGLE_REDIRECT_URI` if needed.
+Configure `VITE_API_BASE_URL` in each Vercel environment as the Render backend's HTTPS origin (scheme and hostname, with no path). A Vercel build fails when this value is missing or insecure, and the frontend refuses to send API requests to Vercel's SPA fallback. Do not put backend secrets in Vercel `VITE_*` variables. The backend allows credentialed browser requests only from exact origins in `CLIENT_ORIGIN` and the optional comma-separated `CLIENT_ORIGINS` list.
 
-SMTP must be configured for email registration, email-code sign-in, and password reset. Google sign-in is optional. After changing Vercel environment variables, redeploy so the function receives them. Users can then create accounts from the public registration page; meeting and account data still require authentication.
-
-Vercel can host the frontend and HTTP API, but its serverless functions cannot keep the app's WebSocket signaling connections alive. Video-call signaling and other real-time meeting features therefore need a persistent Node.js host; for the complete app, deploy the frontend/API and WebSocket server on a platform that supports long-lived connections.
+Meeting pages are served by the Render backend at `/meetings`; they are opened after sign-in. Configure `VITE_WS_URL` on Render as the backend's WSS origin if you need to override the meeting client's default same-host connection. Keep the signaling service on a single instance until meeting-room state is shared across instances.
 
 ## Deploying on Render
 
-The repository includes a Render Blueprint in `render.yaml`. In Render, create a new Blueprint from this repository and provide `MONGODB_URI`, `CLIENT_ORIGIN`, and the SMTP settings when prompted. Render generates separate `JWT_SECRET` and `OTP_SECRET` values. Allow connections from the Render service to your MongoDB Atlas cluster.
+The repository includes a Render Blueprint in `render.yaml`. Create the Node web service from the repository root. It runs `npm ci && npm run build`, starts with `npm start`, binds to Render's `PORT` on `0.0.0.0`, and checks `/api/health`.
 
-After Render creates the service, set `CLIENT_ORIGIN` to its public HTTPS URL and set `GOOGLE_REDIRECT_URI` to `<CLIENT_ORIGIN>/api/auth/google/callback`, then redeploy. Add that exact redirect URI to the Google OAuth client's authorized redirect URIs. Set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in Render to enable Google sign-in. These values must come from your Google Cloud OAuth client; the app cannot complete Google sign-in without them.
+Set `CLIENT_ORIGIN` to the primary public Vercel frontend origin (HTTPS, no path). Add any Preview frontend origin that needs authenticated access to the comma-separated `CLIENT_ORIGINS` list using exact HTTPS origins; wildcard domains are rejected. Configure `MONGODB_URI`, separate generated `JWT_SECRET`/`OTP_SECRET`, and one email provider in Render. For Gmail SMTP, use the `SMTP_*` settings on a plan that permits SMTP. For Render Free, configure `EMAIL_PROVIDER=resend`, `RESEND_API_KEY`, and `RESEND_FROM` after verifying a sender domain; optionally set `EMAIL_TEST_TO` for one authorized test message. Set `VITE_WS_URL` to the Render service's WSS origin if overriding the default. Set `GOOGLE_REDIRECT_URI` to `https://<render-service-domain>/api/auth/google/callback` and register that exact URL in the Google OAuth client's authorized redirect URIs. Configure the Google client ID and secret in Render. Google login stores a validated frontend return origin through the callback and redirects only to `CLIENT_ORIGIN` or an exact `CLIENT_ORIGINS` entry.
 
-The service builds the Vite client and serves it with the Express API and WebSocket signaling on the same persistent Node.js host. The `/api/health` endpoint is configured as its deployment health check.
+For Render Free, set `EMAIL_PROVIDER=resend`, `RESEND_API_KEY`, and `RESEND_FROM` in the Render service after verifying a sender domain with the provider. Optionally set `EMAIL_TEST_TO` to an authorized test inbox; the provider test command sends nothing unless `--send-test-email` is explicitly supplied. Alternatively, keep `EMAIL_PROVIDER=smtp` and use a Render plan that permits outbound SMTP. Do not bypass OTP verification if delivery is unavailable.
+
+The Render service runs Express, MongoDB-backed API routes, the meeting page, and WebSocket signaling. The browser sends API requests directly to the Render origin. Credentialed CORS and secure cross-site cookies are enabled for the exact configured frontend origin. Keep the service single-instance while the room registry is held in process memory.
 
 ## Troubleshooting
 
@@ -84,4 +89,4 @@ The service builds the Vite client and serves it with the Express API and WebSoc
 - **Email code is not sent:** verify the SMTP server, TLS port, credentials, and sender address.
 - **Camera/microphone unavailable:** use a supported browser, allow device permissions, and close other apps using the camera.
 - **Remote video cannot connect:** confirm both accounts are using the same invite, check the browser console, and configure TURN if needed.
-- **Node cannot find a dependency:** run `npm install`.
+- **Node cannot find a dependency:** run `npm ci` from the repository root.

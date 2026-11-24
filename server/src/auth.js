@@ -25,6 +25,8 @@ const MAX_OTP_SENDS_PER_WINDOW = 5;
 const MAX_OTP_ATTEMPTS = 5;
 const PASSWORD_MIN_LENGTH = 8;
 const PASSWORD_MAX_LENGTH = 128;
+const RESET_REQUEST_MESSAGE = "If an account exists for that email, password reset instructions will be sent when email delivery is available.";
+const DUPLICATE_ACCOUNT_MESSAGE = "An account already uses this email. Sign in with Google or your existing email sign-in method.";
 
 function safeUser(user) {
   return { id: String(user._id), displayName: user.displayName, email: user.email };
@@ -35,7 +37,7 @@ function setSessionCookie(res, userId, remember = true) {
   res.cookie(config.sessionCookie, createSessionToken(userId, config.jwtSecret, Date.now(), maxAge), {
     httpOnly: true,
     secure: config.nodeEnv === "production",
-    sameSite: "lax",
+    sameSite: config.nodeEnv === "production" ? "none" : "lax",
     path: "/",
     maxAge
   });
@@ -64,14 +66,19 @@ function setTransientCookie(res, name, value, maxAge) {
   res.cookie(name, value, {
     httpOnly: true,
     secure: config.nodeEnv === "production",
-    sameSite: "lax",
+    sameSite: config.nodeEnv === "production" ? "none" : "lax",
     path: "/",
     maxAge
   });
 }
 
 function clearTransientCookie(res, name) {
-  res.clearCookie(name, { httpOnly: true, secure: config.nodeEnv === "production", sameSite: "lax", path: "/" });
+  res.clearCookie(name, {
+    httpOnly: true,
+    secure: config.nodeEnv === "production",
+    sameSite: config.nodeEnv === "production" ? "none" : "lax",
+    path: "/"
+  });
 }
 
 export function createAuthRouter({
@@ -105,11 +112,14 @@ router.post("/request-otp", authRateLimit, async (req, res, next) => {
     if (password !== undefined && !validPassword(password)) return res.status(400).json({ detail: "Use a password between 8 and 128 characters." });
 
     const user = await UserModel.findOne({ email: identity });
-    if (intent === "register" && user) return res.status(409).json({ detail: "An account already uses this contact. Sign in instead." });
+    if (intent === "register" && user) return res.status(409).json({ detail: DUPLICATE_ACCOUNT_MESSAGE });
     if (intent === "login" && !user) return res.status(404).json({ detail: "No account uses this contact. Register first." });
 
     const now = new Date();
     const existing = await OtpModel.findOne({ identity, intent });
+    if (intent === "register" && req.body?.termsAccepted !== true && !existing?.termsAcceptedAt) {
+      return res.status(400).json({ detail: "Accept the Terms and Conditions before creating an account." });
+    }
     if (existing && now.getTime() - existing.sentAt.getTime() < RESEND_COOLDOWN_MS) {
       const retryAfter = Math.ceil((RESEND_COOLDOWN_MS - (now.getTime() - existing.sentAt.getTime())) / 1000);
       return res.status(429).json({ detail: `Wait ${retryAfter} seconds before requesting another code.`, retryAfter });
@@ -126,7 +136,17 @@ router.post("/request-otp", authRateLimit, async (req, res, next) => {
     const passwordHash = password === undefined ? existing?.passwordHash : await hashPassword(password);
     await OtpModel.findOneAndUpdate(
       { identity, intent },
-      { $set: { codeHash, displayName: name, passwordHash, attempts: 0, sendCount: sendCount + 1, windowStarted, sentAt: now, expiresAt: new Date(now.getTime() + OTP_LIFETIME_MS) } },
+      { $set: {
+        codeHash,
+        displayName: name,
+        passwordHash,
+        attempts: 0,
+        sendCount: sendCount + 1,
+        windowStarted,
+        sentAt: now,
+        expiresAt: new Date(now.getTime() + OTP_LIFETIME_MS),
+        ...(intent === "register" ? { termsAcceptedAt: existing?.termsAcceptedAt || now } : {})
+      } },
       { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true }
     );
     try {
@@ -157,6 +177,7 @@ router.post("/password/login", authRateLimit, async (req, res, next) => {
     if (!user?.passwordHash || !await verifyPassword(password, user.passwordHash)) {
       return res.status(401).json({ detail: "Email or password is incorrect." });
     }
+    if (!user.verifiedAt) return res.status(403).json({ detail: "Verify your email before signing in with a password." });
     setSessionCookie(res, user._id, req.body?.remember !== false);
     return res.json({ user: safeUser(user) });
   } catch (error) {
@@ -169,7 +190,7 @@ router.post("/password/reset-request", authRateLimit, async (req, res, next) => 
   try {
     const identity = normalizeEmail(req.body?.identifier);
     const user = await UserModel.findOne({ email: identity });
-    if (!user) return res.json({ message: "If an account exists for that email, a password reset link is on its way." });
+    if (!user) return res.json({ message: RESET_REQUEST_MESSAGE });
 
     const { token, tokenHash } = createPasswordResetToken();
     const expiresAt = new Date(Date.now() + 30 * 60 * 1000);
@@ -184,11 +205,10 @@ router.post("/password/reset-request", authRateLimit, async (req, res, next) => 
       await deliverPasswordReset({ identity, resetUrl: resetUrl.toString() });
     } catch (error) {
       await ResetModel.deleteOne({ identity, tokenHash });
-      if (error instanceof DeliveryConfigurationError) return res.status(503).json({ detail: error.message });
       console.error("Password reset email failed:", error?.code || error?.name || "provider error");
-      return res.status(502).json({ detail: "Could not send the password reset email. Please try again later." });
+      return res.json({ message: RESET_REQUEST_MESSAGE });
     }
-    return res.json({ message: "If an account exists for that email, a password reset link is on its way." });
+    return res.json({ message: RESET_REQUEST_MESSAGE });
   } catch (error) {
     if (error instanceof Error && error.message.startsWith("Enter ")) return res.status(400).json({ detail: error.message });
     return next(error);
@@ -226,7 +246,10 @@ router.get("/google", (req, res) => {
     return res.redirect(`${config.clientOrigin}/?authError=google_not_configured`);
   }
   const state = randomBytes(32).toString("base64url");
+  const requestedOrigin = String(req.query?.return_origin || "");
+  const returnOrigin = config.clientOrigins.includes(requestedOrigin) ? requestedOrigin : config.clientOrigin;
   setTransientCookie(res, "meetflow_oauth_state", state, 10 * 60 * 1000);
+  setTransientCookie(res, "meetflow_oauth_origin", returnOrigin, 10 * 60 * 1000);
   return res.redirect(oauthClient.generateAuthUrl({
     access_type: "online",
     scope: ["openid", "email", "profile"],
@@ -235,10 +258,13 @@ router.get("/google", (req, res) => {
 });
 
 router.get("/google/callback", async (req, res, next) => {
-  const loginUrl = new URL("/", config.clientOrigin);
+  const storedOrigin = req.cookies?.meetflow_oauth_origin || "";
+  const returnOrigin = config.clientOrigins.includes(storedOrigin) ? storedOrigin : config.clientOrigin;
+  const loginUrl = new URL("/", returnOrigin);
   const returnedState = String(req.query?.state || "");
   const storedState = req.cookies?.meetflow_oauth_state || "";
   clearTransientCookie(res, "meetflow_oauth_state");
+  clearTransientCookie(res, "meetflow_oauth_origin");
   if (req.query?.error === "access_denied") {
     loginUrl.searchParams.set("authError", "google_cancelled");
     return res.redirect(loginUrl.toString());
@@ -278,7 +304,7 @@ router.get("/google/callback", async (req, res, next) => {
       await user.save();
     }
     setSessionCookie(res, user._id);
-    const welcomeUrl = new URL("/welcome", config.clientOrigin);
+    const welcomeUrl = new URL("/welcome", returnOrigin);
     if (!isNewUser) {
       welcomeUrl.searchParams.set("returning", "1");
       welcomeUrl.searchParams.set("next", "/meetings");
@@ -324,6 +350,7 @@ router.post("/verify-otp", authRateLimit, async (req, res, next) => {
         ...contact,
         displayName: challenge.displayName,
         passwordHash: challenge.passwordHash,
+        termsAcceptedAt: challenge.termsAcceptedAt,
         verifiedAt: now
       });
     } else {
@@ -333,7 +360,7 @@ router.post("/verify-otp", authRateLimit, async (req, res, next) => {
     setSessionCookie(res, user._id);
     return res.json({ user: safeUser(user) });
   } catch (error) {
-    if (error?.code === 11000) return res.status(409).json({ detail: "An account already uses this contact. Sign in instead." });
+    if (error?.code === 11000) return res.status(409).json({ detail: DUPLICATE_ACCOUNT_MESSAGE });
     if (error instanceof Error && (error.message.startsWith("Enter ") || error.message.startsWith("Choose "))) {
       return res.status(400).json({ detail: error.message });
     }
@@ -341,9 +368,17 @@ router.post("/verify-otp", authRateLimit, async (req, res, next) => {
   }
 });
 
-router.get("/me", requireAuth, (req, res) => res.json({ user: safeUser(req.user) }));
+router.get("/me", (req, res, next) => {
+  res.set("Cache-Control", "no-store");
+  return next();
+}, requireAuth, (req, res) => res.json({ user: safeUser(req.user) }));
 router.post("/logout", (_req, res) => {
-  res.clearCookie(config.sessionCookie, { httpOnly: true, secure: config.nodeEnv === "production", sameSite: "lax", path: "/" });
+  res.clearCookie(config.sessionCookie, {
+    httpOnly: true,
+    secure: config.nodeEnv === "production",
+    sameSite: config.nodeEnv === "production" ? "none" : "lax",
+    path: "/"
+  });
   res.json({ ok: true });
 });
 return router;

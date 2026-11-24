@@ -7,7 +7,13 @@ const userSchema = new Schema({
   email: { type: String, default: undefined, unique: true, sparse: true, index: true },
   passwordHash: { type: String, default: undefined },
   googleId: { type: String, default: undefined, unique: true, sparse: true },
-  verifiedAt: { type: Date, required: true }
+  verifiedAt: { type: Date, required: true },
+  termsAcceptedAt: { type: Date, default: undefined },
+  avatar: {
+    provider: { type: String, enum: ["cloudinary"], default: undefined },
+    publicId: { type: String, default: undefined },
+    url: { type: String, default: undefined }
+  }
 }, { timestamps: true });
 
 const otpSchema = new Schema({
@@ -16,6 +22,7 @@ const otpSchema = new Schema({
   codeHash: { type: String, required: true },
   displayName: { type: String, default: "" },
   passwordHash: { type: String, default: undefined },
+  termsAcceptedAt: { type: Date, default: undefined },
   attempts: { type: Number, default: 0 },
   sendCount: { type: Number, default: 0 },
   windowStarted: { type: Date, required: true },

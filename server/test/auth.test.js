@@ -1,13 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-process.env.JWT_SECRET ||= "test-session-secret-012345678901234567890123";
-process.env.OTP_SECRET ||= "test-otp-secret-01234567890123456789012345";
-process.env.MONGODB_URI ||= "mongodb://127.0.0.1:27017/meetflow-test";
+process.env.NODE_ENV = "test";
+process.env.CLIENT_ORIGIN = "http://127.0.0.1:5173";
+process.env.CLIENT_ORIGINS = "https://preview.example.test";
+process.env.JWT_SECRET = "test-session-secret-012345678901234567890123";
+process.env.OTP_SECRET = "test-otp-secret-01234567890123456789012345";
+process.env.MONGODB_URI = "mongodb://127.0.0.1:27017/meetflow-test";
+process.env.GOOGLE_CLIENT_ID = "test-google-client-id";
+process.env.GOOGLE_CLIENT_SECRET = "test-google-client-secret";
+process.env.GOOGLE_REDIRECT_URI = "http://127.0.0.1:8000/api/auth/google/callback";
 
-const [{ createAuthRouter }, security] = await Promise.all([
+const [{ createAuthRouter }, security, { config }] = await Promise.all([
   import("../src/auth.js"),
-  import("../src/security.js")
+  import("../src/security.js"),
+  import("../src/config.js")
 ]);
 
 function makeModels() {
@@ -103,7 +110,12 @@ async function openHarness(deliverOtp, deliverPasswordReset, oauthClient) {
   app.use((req, _res, next) => {
     req.cookies = Object.fromEntries(String(req.headers.cookie || "").split(";").flatMap(part => {
       const separator = part.indexOf("=");
-      return separator < 0 ? [] : [[part.slice(0, separator).trim(), part.slice(separator + 1).trim()]];
+      if (separator < 0) return [];
+      try {
+        return [[part.slice(0, separator).trim(), decodeURIComponent(part.slice(separator + 1).trim())]];
+      } catch {
+        return [];
+      }
     }));
     next();
   });
@@ -119,6 +131,9 @@ async function closeHarness(harness) {
 }
 
 async function post(baseUrl, route, body) {
+  if (route === "/request-otp" && body?.intent === "register" && !Object.hasOwn(body, "termsAccepted")) {
+    body = { ...body, termsAccepted: true };
+  }
   return fetch(`${baseUrl}${route}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -145,17 +160,19 @@ function makeGoogleOAuthClient(profile) {
   };
 }
 
-async function completeGoogleCallback(harness, oauthClient) {
-  const started = await fetch(`${harness.baseUrl}/google`, { redirect: "manual" });
+async function completeGoogleCallback(harness, oauthClient, returnOrigin) {
+  const startUrl = new URL(`${harness.baseUrl}/google`);
+  if (returnOrigin) startUrl.searchParams.set("return_origin", returnOrigin);
+  const started = await fetch(startUrl, { redirect: "manual" });
   assert.equal(started.status, 302);
   assert.equal(new URL(started.headers.get("location")).searchParams.get("state"), oauthClient.issuedState);
-  const stateCookie = started.headers.getSetCookie().find(cookie => cookie.startsWith("meetflow_oauth_state="));
-  assert.ok(stateCookie);
+  const cookies = started.headers.getSetCookie().filter(cookie => cookie.startsWith("meetflow_oauth_state=") || cookie.startsWith("meetflow_oauth_origin="));
+  assert.ok(cookies.some(cookie => cookie.startsWith("meetflow_oauth_state=")));
   const callbackUrl = new URL(`${harness.baseUrl}/google/callback`);
   callbackUrl.searchParams.set("state", oauthClient.issuedState);
   callbackUrl.searchParams.set("code", "mock-google-code");
   const callback = await fetch(callbackUrl, {
-    headers: { cookie: stateCookie.split(";", 1)[0] },
+    headers: { cookie: cookies.map(cookie => cookie.split(";", 1)[0]).join("; ") },
     redirect: "manual"
   });
   return callback;
@@ -164,6 +181,47 @@ async function completeGoogleCallback(harness, oauthClient) {
 test("normalizes email addresses", () => {
   assert.equal(security.normalizeEmail("  NAVYA@Example.com "), "navya@example.com");
   assert.throws(() => security.normalizeEmail("not-an-email"), /valid email address/);
+});
+
+test("Google OAuth returns to an explicitly allowed Preview origin", async t => {
+  const profile = {
+    sub: "google-preview-user",
+    email: "google.preview@example.com",
+    email_verified: true,
+    name: "Google Preview User"
+  };
+  const oauthClient = makeGoogleOAuthClient(profile);
+  const harness = await openHarness(undefined, undefined, oauthClient);
+  t.after(() => closeHarness(harness));
+
+  const callback = await completeGoogleCallback(harness, oauthClient, "https://preview.example.test");
+  assert.equal(callback.status, 302);
+  assert.equal(new URL(callback.headers.get("location")).origin, "https://preview.example.test");
+});
+
+test("Google OAuth ignores an unapproved return origin", async t => {
+  const profile = {
+    sub: "google-untrusted-origin-user",
+    email: "google.untrusted@example.com",
+    email_verified: true,
+    name: "Google User"
+  };
+  const oauthClient = makeGoogleOAuthClient(profile);
+  const harness = await openHarness(undefined, undefined, oauthClient);
+  t.after(() => closeHarness(harness));
+
+  const callback = await completeGoogleCallback(harness, oauthClient, "https://attacker.example");
+  assert.equal(callback.status, 302);
+  assert.equal(new URL(callback.headers.get("location")).origin, config.clientOrigin);
+});
+
+test("session identity endpoint is not cacheable", async t => {
+  const harness = await openHarness();
+  t.after(() => closeHarness(harness));
+
+  const response = await fetch(`${harness.baseUrl}/me`);
+  assert.equal(response.status, 401);
+  assert.equal(response.headers.get("cache-control"), "no-store");
 });
 
 test("session tokens reject invalid signatures and expire", () => {
@@ -187,12 +245,15 @@ test("Google OAuth creates a first-time account and issues the normal Meetflow s
 
   const callback = await completeGoogleCallback(harness, oauthClient);
   assert.equal(callback.status, 302);
-  assert.equal(new URL(callback.headers.get("location")).pathname, "/welcome");
+  const welcomeUrl = new URL(callback.headers.get("location"));
+  assert.equal(welcomeUrl.pathname, "/welcome");
+  assert.equal(welcomeUrl.origin, config.clientOrigin);
   assert.equal(harness.users.length, 1);
   assert.equal(harness.users[0].email, profile.email);
   assert.equal(harness.users[0].googleId, profile.sub);
   const sessionCookie = callback.headers.getSetCookie().find(cookie => cookie.startsWith("meetflow_session="));
   assert.match(sessionCookie, /HttpOnly/i);
+  assert.match(sessionCookie, config.nodeEnv === "production" ? /SameSite=None/i : /SameSite=Lax/i);
   const token = sessionCookie.match(/meetflow_session=([^;]+)/)?.[1];
   assert.equal(security.verifySessionToken(token, process.env.JWT_SECRET)?.sub, harness.users[0]._id);
 });
@@ -222,6 +283,7 @@ test("Google OAuth logs into an existing Google account without creating a dupli
   assert.equal(destination.searchParams.get("next"), "/meetings");
   assert.equal(harness.users.length, 1);
   const sessionCookie = callback.headers.getSetCookie().find(cookie => cookie.startsWith("meetflow_session="));
+  assert.match(sessionCookie, config.nodeEnv === "production" ? /SameSite=None/i : /SameSite=Lax/i);
   const token = sessionCookie?.match(/meetflow_session=([^;]+)/)?.[1];
   assert.equal(security.verifySessionToken(token, process.env.JWT_SECRET)?.sub, existing._id);
 });
@@ -258,6 +320,22 @@ test("registration sends an OTP without exposing it and verifies before creating
   assert.equal((await verified.json()).user.displayName, "Alex");
   assert.equal(harness.users.length, 1);
   assert.equal(harness.users[0].email, "alex@example.com");
+  assert.ok(harness.users[0].termsAcceptedAt instanceof Date);
+});
+
+test("new registration rejects an unchecked terms acceptance before requesting OTP", async t => {
+  let deliveryCalled = false;
+  const harness = await openHarness(async () => { deliveryCalled = true; });
+  t.after(() => closeHarness(harness));
+
+  const response = await post(harness.baseUrl, "/request-otp", {
+    intent: "register", identifier: "consent@example.com", displayName: "Consent", termsAccepted: false
+  });
+  assert.equal(response.status, 400);
+  assert.match((await response.json()).detail, /Accept the Terms/);
+  assert.equal(deliveryCalled, false);
+  assert.equal(harness.challenges.size, 0);
+  assert.equal(harness.users.length, 0);
 });
 
 test("expired OTPs are rejected and duplicate registration does not send another code", async t => {
@@ -410,6 +488,54 @@ test("password accounts verify email, authenticate, and reset passwords", async 
     identifier: "taylor@example.com", password: "fresh123"
   });
   assert.equal(newLogin.status, 200);
+});
+
+test("a Google-only account cannot password-login without creating or assigning a password", async t => {
+  const harness = await openHarness();
+  t.after(() => closeHarness(harness));
+  const account = await harness.UserModel.create({
+    displayName: "Google Member", email: "google.member@example.com", googleId: "google-member-id", verifiedAt: new Date()
+  });
+
+  const response = await post(harness.baseUrl, "/password/login", {
+    identifier: account.email, password: "unknown-password"
+  });
+  assert.equal(response.status, 401);
+  assert.equal(response.headers.get("set-cookie"), null);
+  assert.equal(harness.users.length, 1);
+  assert.equal(harness.users[0].googleId, "google-member-id");
+  assert.equal(harness.users[0].passwordHash, undefined);
+});
+
+test("an unverified password account cannot create a login session", async t => {
+  const harness = await openHarness();
+  t.after(() => closeHarness(harness));
+  const passwordHash = await security.hashPassword("unverified-password");
+  const account = await harness.UserModel.create({
+    displayName: "Unverified Member", email: "unverified@example.com", passwordHash
+  });
+
+  const response = await post(harness.baseUrl, "/password/login", {
+    identifier: account.email, password: "unverified-password"
+  });
+  assert.equal(response.status, 403);
+  assert.equal(response.headers.get("set-cookie"), null);
+  assert.equal(harness.users[0].googleId, undefined);
+});
+
+test("password-reset requests do not reveal account existence when delivery fails", async t => {
+  const harness = await openHarness(undefined, async () => { throw new Error("mail provider internal details"); });
+  t.after(() => closeHarness(harness));
+  await harness.UserModel.create({
+    displayName: "Reset Member", email: "reset.member@example.com", googleId: "reset-google-id", verifiedAt: new Date()
+  });
+
+  const known = await post(harness.baseUrl, "/password/reset-request", { identifier: "reset.member@example.com" });
+  const unknown = await post(harness.baseUrl, "/password/reset-request", { identifier: "unknown.member@example.com" });
+  assert.equal(known.status, 200);
+  assert.equal(unknown.status, 200);
+  assert.deepEqual(await known.json(), await unknown.json());
+  assert.equal(harness.resets.size, 0);
 });
 
 test("password hashing rejects weak passwords and verifies stored hashes", async () => {

@@ -1,9 +1,12 @@
 import express from "express";
 import { fileURLToPath } from "node:url";
 import helmet from "helmet";
+import mongoose from "mongoose";
 import { authRouter, requireAuth } from "./auth.js";
 import { config } from "./config.js";
+import { createCorsMiddleware } from "./cors.js";
 import { Meeting } from "./models.js";
+import { profileRouter } from "./profile.js";
 import { verifySessionToken } from "./security.js";
 
 export const MAX_ROOM_PARTICIPANTS = 100;
@@ -23,10 +26,15 @@ app.use(helmet({
       fontSrc: ["'self'", "https://fonts.gstatic.com", "data:"],
       imgSrc: ["'self'", "data:", "blob:", "https:"],
       mediaSrc: ["'self'", "blob:"],
-      connectSrc: ["'self'", "ws:", "wss:"]
+      connectSrc: ["'self'", "ws:", "wss:", config.apiBaseUrl, config.webSocketUrl].filter(Boolean)
     }
   }
 }));
+app.use(createCorsMiddleware(config));
+app.use("/api", (_req, res, next) => {
+  res.setHeader("Cache-Control", "no-store");
+  next();
+});
 app.use(express.json({ limit: "32kb" }));
 app.use((req, _res, next) => {
   req.cookies = Object.fromEntries(String(req.headers.cookie || "").split(";").flatMap(item => {
@@ -42,14 +50,27 @@ app.use((req, _res, next) => {
   next();
 });
 
-app.get("/api/health", (_req, res) => res.json({
-  status: "ok",
-  app: "Meetflow",
-  database: "mongodb",
-  max_room_participants: MAX_ROOM_PARTICIPANTS,
-  room_capacity_note: "Built for up to 100 participants per room with mesh-style WebRTC signaling."
-}));
+app.get("/api/health", (_req, res) => {
+  const databaseReady = mongoose.connection.readyState === 1;
+  return res.status(databaseReady ? 200 : 503).json({
+    status: databaseReady ? "ok" : "degraded",
+    app: "Meetflow",
+    database: "mongodb",
+    database_ready: databaseReady,
+    max_room_participants: MAX_ROOM_PARTICIPANTS,
+    room_capacity_note: "The signaling admission limit is 100; peer-to-peer media capacity depends on participant devices and network conditions."
+  });
+});
 app.use("/api/auth", authRouter);
+app.use("/api/profile", profileRouter);
+app.get("/static/runtime-config.js", (_req, res) => {
+  const runtimeConfig = JSON.stringify({
+    apiBaseUrl: config.apiBaseUrl,
+    webSocketUrl: config.webSocketUrl,
+    clientOrigin: config.clientOrigin
+  }).replace(/</g, "\\u003c");
+  res.type("application/javascript").set("Cache-Control", "no-store").send(`window.MEETFLOW_RUNTIME_CONFIG=${runtimeConfig};`);
+});
 app.use("/static", express.static(staticDirectory, { fallthrough: true, maxAge: config.nodeEnv === "production" ? "1d" : 0 }));
 
 app.get("/api/meetings", requireAuth, async (req, res, next) => {
@@ -158,10 +179,16 @@ app.get("*splat", (req, res, next) => {
 
 app.use((error, _req, res, _next) => {
   if (res.headersSent) return;
+  if (error?.type === "entity.parse.failed") {
+    return res.status(400).json({ detail: "Request body must be valid JSON." });
+  }
+  if (error?.type === "entity.too.large") {
+    return res.status(413).json({ detail: "Request body is too large." });
+  }
   if (error?.name === "ValidationError" || error?.name === "CastError") {
     return res.status(422).json({ detail: "The submitted data is invalid." });
   }
-  console.error("Request failed:", error);
+  console.error("Request failed:", error?.name || "Error", error?.code || "");
   res.status(500).json({ detail: "An unexpected server error occurred." });
 });
 

@@ -1,3 +1,4 @@
+
 # Node.js dependencies
 node_modules/
 
@@ -25,5 +26,6 @@ dist/
 /data/*.db
 /data/*.sqlite
 /data/*.sqlite3
-.vercel/
 
+# Vercel local configuration
+.vercel/

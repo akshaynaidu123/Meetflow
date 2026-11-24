@@ -88,6 +88,38 @@
 .meeting-terms>div{max-height:150px;overflow:auto;margin-top:10px;padding:12px;border:1px solid var(--line);border-radius:8px;background:var(--surface2);color:var(--muted);font-size:12px;line-height:1.55}
 .meeting-terms p{margin:0 0 8px}
 .meeting-terms p:last-child{margin-bottom:0}
+#openProfile[hidden]{display:none}
+.profile-trigger{display:inline-flex;align-items:center;gap:8px;min-width:0;padding:5px 10px 5px 5px;border:1px solid var(--line);border-radius:999px;background:var(--surface);color:var(--text);font-size:12px;font-weight:700}
+.profile-trigger:hover{border-color:color-mix(in srgb,var(--blue) 55%,var(--line))}
+.profile-trigger-avatar,.profile-photo-preview{display:grid;place-items:center;flex:0 0 auto;overflow:hidden;border-radius:50%;background:linear-gradient(135deg,#587eff,#936bff);color:#fff;font-weight:800}
+.profile-trigger-avatar{width:30px;height:30px;font-size:12px}
+.profile-trigger-avatar img,.profile-photo-preview img{width:100%;height:100%;object-fit:cover}
+.profile-settings{display:grid;gap:16px;max-height:min(68vh,720px);overflow-y:auto;padding:2px 5px 3px 0}
+.profile-settings-section{padding:18px;border:1px solid var(--line);border-radius:13px;background:var(--surface)}
+.profile-settings-section h3{margin:0 0 12px;color:var(--text);font-size:15px}
+.profile-settings-section>p{margin:0 0 13px;color:var(--muted);font-size:12px;line-height:1.55}
+.profile-identity{display:flex;align-items:center;gap:13px;margin-bottom:16px}
+.profile-identity b,.profile-identity small{display:block}
+.profile-identity b{color:var(--text);font-size:14px}
+.profile-identity small{margin-top:4px;color:var(--muted);font-size:11px}
+.profile-photo-preview{width:70px;height:70px;font-size:22px}
+.profile-photo-actions{display:flex;flex-wrap:wrap;gap:9px}
+.profile-facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:12px 0 16px}
+.profile-facts>div{display:grid;gap:5px;min-width:0;padding:10px;border-radius:9px;background:var(--surface2)}
+.profile-facts span{color:var(--muted);font-size:10px}
+.profile-facts b{overflow-wrap:anywhere;color:var(--text);font-size:11px}
+.profile-form-actions{display:flex;flex-wrap:wrap;gap:9px}
+.profile-password-toggle{display:flex;align-items:center;gap:8px;margin:10px 0;color:var(--muted);font-size:12px}
+.profile-form-message{min-height:1em;color:var(--muted);font-size:12px}
+.profile-settings-section input[readonly]{opacity:.75}
+.profile-settings-section input[type=file]{width:100%;padding:10px;border:1px dashed var(--line);border-radius:9px;background:var(--surface2);color:var(--text)}
+.profile-settings-section input[type=checkbox]{accent-color:var(--blue)}
+.modal:has(.profile-settings){width:min(100% - 32px,760px);max-width:760px}
+.modal:has(.profile-settings)>p{margin:0 0 17px}
+.modal:has(.profile-settings) .form-field small{display:block;margin-top:5px;color:var(--muted);font-size:11px}
+.modal:has(.profile-settings) .form-field input{width:100%;min-height:42px;padding:10px 12px;border:1px solid var(--line);border-radius:9px;background:var(--surface2);color:var(--text)}
+.modal:has(.profile-settings) .form-field input:focus-visible{outline:2px solid var(--blue);outline-offset:1px}
+.profile-settings button:disabled{cursor:wait;opacity:.65}
 .terms-accept{align-items:flex-start;margin:16px 0}
 .terms-accept input{flex:0 0 16px;margin-top:1px}
 #joinNow:disabled{cursor:not-allowed;opacity:.5;transform:none;box-shadow:none}
@@ -101,6 +133,10 @@
 @media(max-width:460px){
   .lobby-devices{grid-template-columns:1fr}
   #deviceStatus{grid-column:auto}
+  .profile-facts{grid-template-columns:1fr}
+  .profile-settings-section{padding:14px}
+  .profile-trigger{padding:4px}
+  #profileTriggerName{display:none}
 }
 
 body{font-family:Inter,sans-serif}

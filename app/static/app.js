@@ -1,12 +1,27 @@
+import { parseApiResponse } from "./api-response.js";
+import { filterMeetings } from "./meeting-list.js";
+import { queuePendingIceCandidate, takePendingIceCandidates, clearPendingIceCandidates } from "./ice-candidate-queue.js";
+
 const $ = (s, root=document) => root.querySelector(s);
 const $$ = (s, root=document) => [...root.querySelectorAll(s)];
+const runtimeConfig = window.MEETFLOW_RUNTIME_CONFIG || {};
+const MAX_SOCKET_RECONNECT_ATTEMPTS = 8;
+const MAX_SOCKET_RECONNECT_DELAY_MS = 30000;
+function apiEndpoint(path){return (runtimeConfig.apiBaseUrl||"")+path;}
+function inviteOrigin(){return runtimeConfig.clientOrigin||location.origin;}
+function webSocketBase(){
+ if(runtimeConfig.webSocketUrl)return runtimeConfig.webSocketUrl;
+ const protocol=location.protocol==="https:"?"wss":"ws";
+ return protocol+"://"+location.host;
+}
 const hdVideoConstraints = {width:{ideal:1280},height:{ideal:720},frameRate:{ideal:30,max:30}};
 const state = {
   meeting: null, participantId: null, displayName: "Guest", ws: null,
-  localStream: null, screenStream: null, peers: new Map(), peerNames: new Map(),
+  localStream: null, screenStream: null, peers: new Map(), peerNames: new Map(), pendingIce: new Map(),
   muted: false, cameraOff: false, screenSharing: false, recorder: null,
   recordingChunks: [], recordingStarted: 0, recordingTimer: null, chat: [],
   joined: false, raisedHand: false, focus: false, mediaReady: false,
+  reconnectTimer: null, reconnectResetTimer: null, reconnectAttempts: 0, intentionalDisconnect: false,
   startingMeeting: false
 };
 const controlIcons = {
@@ -17,6 +32,7 @@ const controlIcons = {
 };
 const backdrop = $("#modalBackdrop"), modalContent = $("#modalContent");
 const meetingShell = $("#meetingShell");
+let modalReturnFocus = null;
 const rtcConfig = {iceServers:[{urls:"stun:stun.l.google.com:19302"}]};
 const heroDemoVideo = $(".hero-demo-video");
 const reducedMotionPreference = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -109,15 +125,22 @@ function setControlIcon(button, icon, label) {
   button.setAttribute("aria-label", label);
 }
 async function api(url, options={}) {
-  const res = await fetch(url,{headers:{"Content-Type":"application/json"},...options});
-  const data = await res.json().catch(()=>({}));
-  if(!res.ok) throw new Error(data.detail || `Request failed (${res.status})`);
-  return data;
+  const res = await fetch(apiEndpoint(url),{headers:{"Content-Type":"application/json"},credentials:"include",cache:"no-store",...options});
+  return parseApiResponse(res);
 }
-function openModal(html){modalContent.innerHTML=html;backdrop.hidden=false;}
-function closeModal(){backdrop.hidden=true;modalContent.innerHTML="";}
+function openModal(html){if(backdrop.hidden)modalReturnFocus=document.activeElement;modalContent.innerHTML=html;backdrop.hidden=false;requestAnimationFrame(()=>$("#closeModal")?.focus());}
+function closeModal(){backdrop.hidden=true;modalContent.innerHTML="";if(modalReturnFocus?.isConnected)modalReturnFocus.focus();modalReturnFocus=null;}
 $("#closeModal").addEventListener("click",closeModal);
 backdrop.addEventListener("click",e=>{if(e.target===backdrop)closeModal();});
+backdrop.addEventListener("keydown",event=>{
+ if(event.key==="Escape"){event.preventDefault();closeModal();return;}
+ if(event.key!=="Tab")return;
+ const focusable=$$("button:not([disabled]),a[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex='-1'])",backdrop).filter(element=>element.getClientRects().length);
+ if(!focusable.length)return;
+ const first=focusable[0],last=focusable[focusable.length-1];
+ if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus();}
+ else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus();}
+});
 function joinForm(code=""){
   openModal(`<div class="section-kicker">WELCOME TO MEETFLOW</div><h2 id="modalTitle">Join a meeting</h2><p>Enter the meeting code and the name you want others to see.</p><form id="joinForm"><div class="form-field"><label for="joinName">Your display name</label><input id="joinName" maxlength="60" required placeholder="e.g. Navya" autocomplete="name"></div><div class="form-field"><label for="joinCode">Meeting code or link</label><input id="joinCode" value="${escapeAttr(code)}" required placeholder="e.g. A1B2C3D4"></div><button class="btn btn-primary" type="submit">Continue to meeting →</button></form>`);
   $("#joinForm").addEventListener("submit",async e=>{
@@ -180,7 +203,7 @@ async function createMeeting(){
   await new Promise(resolve=>setTimeout(resolve,Math.max(0,900-(performance.now()-startedAt))));
   hideMeetingLaunch();
   void loadMeetings();
-  enterLobby(m,"Guest");
+  await enterLobby(m,"Guest");
  }catch(e){hideMeetingLaunch();toast(`Couldn't start your meeting: ${e.message}`);}
  finally{
   state.startingMeeting=false;
@@ -188,7 +211,7 @@ async function createMeeting(){
  }
 }
 function openCreated(m,scheduled){
- const inviteUrl=`${location.origin}/?meeting=${m.code}`;
+ const inviteUrl=`${inviteOrigin()}/?meeting=${m.code}`;
  openModal(`<div class="section-kicker">${scheduled?"MEETING SCHEDULED":"YOUR ROOM IS READY"}</div><h2 id="modalTitle">${escapeHtml(m.title)}</h2><p>${scheduled?"Your meeting has been saved.":"Share this invite link with the people you want to meet."}</p><div class="form-field"><label>Meeting code</label><input readonly value="${m.code}" id="createdCode"></div><div class="form-field"><label>Invitation link</label><input readonly value="${inviteUrl}" id="createdLink"></div><button class="btn btn-primary" id="copyCreated">Copy invitation link</button><button class="btn btn-secondary" id="enterCreated">${scheduled?"Open meeting":"Join meeting now"} →</button>`);
  $("#copyCreated").onclick=async()=>{await navigator.clipboard.writeText(inviteUrl).catch(()=>{});toast("Invite link copied if clipboard permission is available.");};
  $("#enterCreated").onclick=async()=>{closeModal();joinForm(m.code);};
@@ -198,18 +221,106 @@ $("#openJoin").onclick=()=>joinForm();$("#openJoin2").onclick=()=>joinForm();$("
 $("#refreshMeetings").onclick=loadMeetings;
 $("#signOut").onclick=async()=>{try{await api("/api/auth/logout",{method:"POST"});location.replace("/");}catch(error){toast(`Couldn't sign out: ${error.message}`);}};
 
+function setProfileShortcut(profile){
+ const button=$("#openProfile"),avatar=$("#profileTriggerAvatar"),name=$("#profileTriggerName");
+ if(!button||!profile)return;
+ const label=(profile.displayName||profile.email||"Profile").trim();
+ name.textContent=label.split(/\s+/)[0]||"Profile";
+ avatar.innerHTML=`<span>${escapeHtml((label[0]||"M").toUpperCase())}</span>`;
+ if(profile.avatarUrl&&profile.avatarUrl.startsWith("https://res.cloudinary.com/"))avatar.innerHTML=`<img src="${escapeAttr(profile.avatarUrl)}" alt="">`;
+ button.hidden=false;
+}
+async function getProfile(){
+ const result=await api("/api/profile");
+ setProfileShortcut(result.profile);
+ return result.profile;
+}
+function profileMarkup(profile){
+ const authLabels={google:"Google",password:"Email and password","email-code":"Email code"};
+ const methods=(profile.authMethods||[]).map(method=>authLabels[method]||"Email").join(" · ")||"Email";
+ const created=profile.createdAt?new Date(profile.createdAt).toLocaleDateString(undefined,{year:"numeric",month:"long",day:"numeric"}):"Not available";
+ const initials=(profile.displayName||profile.email||"M").trim().charAt(0).toUpperCase()||"M";
+ const forgotUrl=new URL("/forgot-password",runtimeConfig.clientOrigin||location.origin).href;
+ const avatar=profile.avatarUrl&&profile.avatarUrl.startsWith("https://res.cloudinary.com/")
+  ?`<img id="profilePhotoPreview" src="${escapeAttr(profile.avatarUrl)}" alt="Profile photo">`
+  :`<span id="profilePhotoInitial" aria-hidden="true">${escapeHtml(initials)}</span>`;
+ return `<div class="section-kicker">ACCOUNT SETTINGS</div><h2 id="modalTitle">Your profile</h2><p>Manage your personal information and account security.</p>
+  <div class="profile-settings">
+   <section class="profile-settings-section" aria-labelledby="profilePersonalTitle"><h3 id="profilePersonalTitle">Personal information</h3>
+    <form id="profileForm"><div class="profile-identity"><div class="profile-photo-preview" id="profilePhotoPreviewWrap">${avatar}</div><div><b>${escapeHtml(profile.displayName||"Meetflow member")}</b><small>${profile.emailVerified?"Verified email":"Email not verified"}</small></div></div>
+     <div class="form-field"><label for="profileDisplayName">Full name</label><input id="profileDisplayName" name="displayName" value="${escapeAttr(profile.displayName||"")}" maxlength="60" autocomplete="name" required></div>
+     <div class="form-field"><label for="profileEmail">Email address</label><input id="profileEmail" type="email" value="${escapeAttr(profile.email||"")}" readonly aria-describedby="profileEmailHelp"><small id="profileEmailHelp">Email changes require a separate verification flow.</small></div>
+     <div class="profile-facts"><div><span>Account created</span><b>${escapeHtml(created)}</b></div><div><span>Sign-in methods</span><b>${escapeHtml(methods)}</b></div></div>
+     <div class="profile-form-actions"><button class="btn btn-primary" id="saveProfile" type="submit">Save personal information</button><button class="btn btn-ghost" id="cancelProfileEdit" type="button">Cancel</button></div>
+    </form>
+   </section>
+   <section class="profile-settings-section" aria-labelledby="profilePhotoTitle"><h3 id="profilePhotoTitle">Profile photo</h3><p>Choose a JPEG, PNG, or WebP image up to 5 MB.</p>
+    <form id="profileAvatarForm"><div class="form-field"><label for="profileAvatarFile">Choose a photo</label><input id="profileAvatarFile" type="file" accept="image/jpeg,image/png,image/webp"><small id="profilePhotoStatus" aria-live="polite">A preview appears before upload.</small></div>
+     <div class="profile-photo-actions"><button class="btn btn-secondary" id="uploadProfilePhoto" type="submit" disabled>Upload photo</button>${profile.avatarUrl?'<button class="btn btn-ghost" id="removeProfilePhoto" type="button">Remove photo</button>':""}</div>
+    </form>
+   </section>
+   <section class="profile-settings-section" aria-labelledby="profileSecurityTitle"><h3 id="profileSecurityTitle">Password and security</h3>
+    ${profile.hasPassword?`<form id="changeProfilePassword"><div class="form-field"><label for="profileCurrentPassword">Current password</label><input id="profileCurrentPassword" type="password" autocomplete="current-password" required></div><div class="form-field"><label for="profileNewPassword">New password</label><input id="profileNewPassword" type="password" minlength="8" maxlength="128" autocomplete="new-password" required></div><div class="form-field"><label for="profileConfirmPassword">Confirm new password</label><input id="profileConfirmPassword" type="password" minlength="8" maxlength="128" autocomplete="new-password" required></div><label class="profile-password-toggle"><input id="showProfilePasswords" type="checkbox"> Show passwords</label><p class="profile-form-message" id="profilePasswordMessage" aria-live="polite"></p><button class="btn btn-primary" id="changePasswordButton" type="submit">Change password</button></form>`:`<p>This account currently signs in with ${profile.authMethods?.includes("google")?"Google or email code":"email code"}. To set an email password, use the verified password-recovery flow.</p><a class="btn btn-secondary" href="${escapeAttr(forgotUrl)}">Set or reset password</a>`}
+   </section>
+   <section class="profile-settings-section" aria-labelledby="profileAccountTitle"><h3 id="profileAccountTitle">Account and session</h3><p>Your account session is active in this browser. Signing out clears this browser's session cookie.</p><button class="btn btn-ghost" id="profileSignOut" type="button">Sign out</button></section>
+  </div>`;
+}
+function showProfileModal(profile){
+ openModal(profileMarkup(profile));
+ setProfileShortcut(profile);
+ const profileForm=$("#profileForm");
+ $("#cancelProfileEdit").addEventListener("click",closeModal);
+ profileForm.addEventListener("submit",async event=>{
+  event.preventDefault();const button=$("#saveProfile");button.disabled=true;button.setAttribute("aria-busy","true");
+  try{const result=await api("/api/profile",{method:"PATCH",body:JSON.stringify({displayName:$("#profileDisplayName").value.trim()})});showProfileModal(result.profile);toast("Profile updated.");}
+  catch(error){toast(error.message);button.disabled=false;button.removeAttribute("aria-busy");}
+ });
+ const photoForm=$("#profileAvatarForm"),fileInput=$("#profileAvatarFile"),uploadButton=$("#uploadProfilePhoto"),photoStatus=$("#profilePhotoStatus");
+ let selectedFile=null,previewUrl=null;
+ fileInput.addEventListener("change",()=>{
+  selectedFile=fileInput.files?.[0]||null;
+  if(previewUrl)URL.revokeObjectURL(previewUrl);previewUrl=null;
+  if(!selectedFile){uploadButton.disabled=true;photoStatus.textContent="A preview appears before upload.";return;}
+  if(!["image/jpeg","image/png","image/webp"].includes(selectedFile.type)||selectedFile.size>5*1024*1024){selectedFile=null;fileInput.value="";uploadButton.disabled=true;photoStatus.textContent="Choose a JPEG, PNG, or WebP image up to 5 MB.";return;}
+  previewUrl=URL.createObjectURL(selectedFile);const wrap=$("#profilePhotoPreviewWrap");wrap.innerHTML=`<img id="profilePhotoPreview" src="${escapeAttr(previewUrl)}" alt="Selected profile photo preview">`;
+  uploadButton.disabled=false;photoStatus.textContent=`Preview ready: ${selectedFile.name} (${(selectedFile.size/1024/1024).toFixed(2)} MB).`;
+ });
+ photoForm.addEventListener("submit",async event=>{
+  event.preventDefault();if(!selectedFile)return;
+  uploadButton.disabled=true;uploadButton.setAttribute("aria-busy","true");photoStatus.textContent="Uploading profile photo…";
+  try{const response=await fetch(apiEndpoint("/api/profile/avatar"),{method:"POST",credentials:"include",cache:"no-store",headers:{"Content-Type":selectedFile.type},body:selectedFile});const result=await parseApiResponse(response);if(previewUrl)URL.revokeObjectURL(previewUrl);showProfileModal(result.profile);toast("Profile photo updated.");}
+  catch(error){photoStatus.textContent=error.message;uploadButton.disabled=false;uploadButton.removeAttribute("aria-busy");}
+ });
+ $("#removeProfilePhoto")?.addEventListener("click",async()=>{
+  if(!window.confirm("Remove your profile photo?"))return;
+  const button=$("#removeProfilePhoto");button.disabled=true;button.setAttribute("aria-busy","true");
+  try{const result=await api("/api/profile/avatar",{method:"DELETE"});showProfileModal(result.profile);toast("Profile photo removed.");}
+  catch(error){toast(error.message);button.disabled=false;button.removeAttribute("aria-busy");}
+ });
+ $("#showProfilePasswords")?.addEventListener("change",event=>["#profileCurrentPassword","#profileNewPassword","#profileConfirmPassword"].forEach(selector=>$(selector).type=event.target.checked?"text":"password"));
+ $("#changeProfilePassword")?.addEventListener("submit",async event=>{
+  event.preventDefault();const button=$("#changePasswordButton"),message=$("#profilePasswordMessage");button.disabled=true;button.setAttribute("aria-busy","true");message.textContent="";
+  try{await api("/api/profile/password/change",{method:"POST",body:JSON.stringify({currentPassword:$("#profileCurrentPassword").value,newPassword:$("#profileNewPassword").value,confirmPassword:$("#profileConfirmPassword").value})});event.currentTarget.reset();message.textContent="Password changed successfully.";button.disabled=false;button.removeAttribute("aria-busy");toast("Password changed.");}
+  catch(error){message.textContent=error.message;button.disabled=false;button.removeAttribute("aria-busy");}
+ });
+ $("#profileSignOut").onclick=()=>$("#signOut").click();
+}
+$("#openProfile")?.addEventListener("click",async()=>{
+ const button=$("#openProfile");button.disabled=true;button.setAttribute("aria-busy","true");
+ try{showProfileModal(await getProfile());}
+ catch(error){toast(error.message);if(error.status===401)button.hidden=true;}
+ finally{button.disabled=false;button.removeAttribute("aria-busy");}
+});
+void getProfile().catch(()=>{});
+
 let cachedMeetings=[];
 let activeMeetingFilter="all";
 function renderMeetings(){
  const container=$("#meetingList");
  const query=$("#meetingSearch").value.trim().toLowerCase();
- const meetings=cachedMeetings.filter(meeting=>{
-  const matchesFilter=activeMeetingFilter==="all"||(activeMeetingFilter==="scheduled"?!!meeting.scheduled_at:!meeting.scheduled_at);
-  const searchable=[meeting.title,meeting.description,meeting.code].join(" ").toLowerCase();
-  return matchesFilter&&searchable.includes(query);
- });
- if(!query){
-  container.innerHTML=`<div class="empty-state"><b>Search your meetings</b><p>Enter a title, agenda, or meeting code to find a meeting.</p></div>`;
+ const meetings=filterMeetings(cachedMeetings,query,activeMeetingFilter);
+ if(!meetings.length&&!query&&cachedMeetings.length===0){
+  container.innerHTML=`<div class="empty-state"><b>No meetings yet</b><p>Create or schedule a meeting and it will appear here.</p></div>`;
   return;
  }
  if(!meetings.length){
@@ -218,7 +329,7 @@ function renderMeetings(){
  }
  container.innerHTML=meetings.map(m=>`<article class="meeting-card"><h3>${escapeHtml(m.title)}</h3><p>${escapeHtml(m.description||"A Meetflow meeting")}</p><div class="meeting-meta">${m.scheduled_at?`◷ ${new Date(m.scheduled_at).toLocaleString()}`:"Instant meeting"} · ${m.duration_minutes} min · <b>${escapeHtml(m.code)}</b></div><div class="meeting-actions"><button class="btn btn-primary small" data-join="${m.code}">Join →</button><button class="btn btn-secondary small" data-copy="${m.code}">Copy invite</button></div></article>`).join("");
  $$('[data-join]',container).forEach(button=>button.onclick=()=>joinForm(button.dataset.join));
- $$('[data-copy]',container).forEach(button=>button.onclick=async()=>{try{await navigator.clipboard.writeText(`${location.origin}/?meeting=${button.dataset.copy}`);toast("Invitation copied.");}catch{toast("Copy unavailable; open the meeting to copy its link.");}});
+ $$('[data-copy]',container).forEach(button=>button.onclick=async()=>{try{await navigator.clipboard.writeText(`${inviteOrigin()}/?meeting=${button.dataset.copy}`);toast("Invitation copied.");}catch{toast("Copy unavailable; open the meeting to copy its link.");}});
 }
 function updateMeetingInsights(meetings){
  const upcoming=meetings.filter(meeting=>meeting.scheduled_at&&new Date(meeting.scheduled_at)>new Date()).sort((a,b)=>new Date(a.scheduled_at)-new Date(b.scheduled_at));
@@ -344,6 +455,68 @@ async function enableLocalMedia(constraints={video:true,audio:true}){
   return false;
  }
 }
+function setConnectionStatus(label, connected=false){
+ const status=$("#connectionStatus");
+ status.classList.toggle("connected",connected);
+ status.innerHTML=`<i></i> ${label}`;
+}
+function clearReconnectTimer(){
+ if(state.reconnectTimer!==null){window.clearTimeout(state.reconnectTimer);state.reconnectTimer=null;}
+}
+function clearReconnectResetTimer(){
+ if(state.reconnectResetTimer!==null){window.clearTimeout(state.reconnectResetTimer);state.reconnectResetTimer=null;}
+}
+function scheduleSocketReconnect(){
+ if(!state.joined||state.intentionalDisconnect)return;
+ if(state.reconnectAttempts>=MAX_SOCKET_RECONNECT_ATTEMPTS){
+  setConnectionStatus("Connection lost");
+  toast("Meeting signaling could not reconnect. Leave and rejoin the meeting to try again.");
+  return;
+ }
+ const delay=Math.min(1000*2**state.reconnectAttempts,MAX_SOCKET_RECONNECT_DELAY_MS);
+ state.reconnectAttempts++;
+ setConnectionStatus(`Reconnecting in ${Math.ceil(delay/1000)}s`);
+ state.reconnectTimer=window.setTimeout(()=>{state.reconnectTimer=null;connectMeetingSocket();},delay);
+}
+function clearRemotePeers(){
+ for(const [peerId,pc] of state.peers){pc.close();$(`[data-peer="${CSS.escape(peerId)}"]`)?.remove();}
+ state.peers.clear();state.peerNames.clear();state.pendingIce.clear();renderPeople();
+}
+function connectMeetingSocket(){
+ if(!state.joined||!state.meeting)return;
+ clearReconnectTimer();
+ let socket;
+ try{
+  socket=new WebSocket(`${webSocketBase()}/ws/${state.meeting.code}/${encodeURIComponent(state.participantId)}`);
+ }catch(error){
+  console.warn("Meeting signaling connection could not start.",error);
+  scheduleSocketReconnect();
+  return;
+ }
+ state.ws=socket;
+ socket.onopen=()=>{
+  if(state.ws!==socket)return;
+  const wasReconnecting=state.reconnectAttempts>0;
+  clearReconnectResetTimer();
+  if(wasReconnecting)state.reconnectResetTimer=window.setTimeout(()=>{state.reconnectAttempts=0;state.reconnectResetTimer=null;},30000);
+  setConnectionStatus("Connected",true);
+  toast(wasReconnecting?"Reconnected to meeting.":"Connected to meeting.");
+ };
+ socket.onmessage=async event=>{
+  if(state.ws!==socket)return;
+  let message;try{message=JSON.parse(event.data);}catch{return;}
+  await handleSignal(message);
+ };
+ socket.onerror=()=>{};
+ socket.onclose=()=>{
+  if(state.ws!==socket)return;
+  setConnectionStatus("Disconnected");
+  if(!state.joined||state.intentionalDisconnect)return;
+  clearReconnectResetTimer();
+  clearRemotePeers();
+  scheduleSocketReconnect();
+ };
+}
 async function startMeeting(preparedStream=null){
  meetingShell.hidden=false;document.body.style.overflow="hidden";
  $("#roomTitle").textContent=state.meeting.title;$("#roomCode").textContent=state.meeting.code;
@@ -351,12 +524,8 @@ async function startMeeting(preparedStream=null){
  state.localStream=preparedStream;state.mediaReady=!!preparedStream;state.muted=!preparedStream?.getAudioTracks().some(track=>track.enabled);state.cameraOff=!preparedStream?.getVideoTracks().some(track=>track.enabled);
  addVideoTile(state.participantId,state.displayName,state.localStream,true);
  updateLocalMediaControls();
- const protocol=location.protocol==="https:"?"wss":"ws";
- state.ws=new WebSocket(`${protocol}://${location.host}/ws/${state.meeting.code}/${encodeURIComponent(state.participantId)}`);
- state.ws.onopen=()=>{$("#connectionStatus").classList.add("connected");$("#connectionStatus").innerHTML="<i></i> Connected";toast("Connected to meeting.");};
- state.ws.onmessage=async ev=>{let msg;try{msg=JSON.parse(ev.data)}catch{return;}await handleSignal(msg);};
- state.ws.onerror=()=>toast("Meeting signaling error. Check that the server is running.");
- state.ws.onclose=()=>{$("#connectionStatus").classList.remove("connected");$("#connectionStatus").innerHTML="<i></i> Disconnected";};
+ clearReconnectResetTimer();state.joined=true;state.intentionalDisconnect=false;state.reconnectAttempts=0;
+ connectMeetingSocket();
  hideMeetingLaunch();
  $("#stageCaption").textContent=`${state.displayName} · ${state.meeting.title}`;
  try{const n=await api(`/api/meetings/${state.meeting.code}/notes`);$("#meetingNotes").value=n.content||"";}catch{}
@@ -370,10 +539,16 @@ async function handleSignal(msg){
  if(msg.type==="peer-left"){removePeer(msg.peerId);return;}
  if(msg.type==="offer"){
   let pc=state.peers.get(msg.from);if(!pc)pc=await makePeer(msg.from,false);
-  try{await pc.setRemoteDescription(new RTCSessionDescription(msg.description));const answer=await pc.createAnswer();await pc.setLocalDescription(answer);sendSignal({type:"answer",target:msg.from,description:pc.localDescription});}catch(e){console.error(e);toast("Could not establish a peer connection.");}return;
+   try{await pc.setRemoteDescription(new RTCSessionDescription(msg.description));await flushPendingIce(msg.from,pc);const answer=await pc.createAnswer();await pc.setLocalDescription(answer);sendSignal({type:"answer",target:msg.from,description:pc.localDescription});}catch(e){console.error(e);toast("Could not establish a peer connection.");}return;
  }
- if(msg.type==="answer"){const pc=state.peers.get(msg.from);if(pc)try{await pc.setRemoteDescription(new RTCSessionDescription(msg.description));}catch(e){console.error(e);}return;}
- if(msg.type==="ice"){const pc=state.peers.get(msg.from);if(pc&&msg.candidate)try{await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));}catch(e){console.warn("ICE candidate ignored",e);}return;}
+  if(msg.type==="answer"){const pc=state.peers.get(msg.from);if(pc)try{await pc.setRemoteDescription(new RTCSessionDescription(msg.description));await flushPendingIce(msg.from,pc);}catch(e){console.error(e);}return;}
+  if(msg.type==="ice"){
+   if(!msg.candidate)return;
+   const pc=state.peers.get(msg.from);
+   if(!pc||!pc.remoteDescription){if(!queuePendingIceCandidate(state.pendingIce,msg.from,msg.candidate))console.warn("Pending ICE candidate queue limit reached.");return;}
+   try{await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));}catch(e){console.warn("ICE candidate ignored",e);}
+   return;
+  }
  if(msg.type==="chat"){appendChat(msg.name||"Guest",msg.message,msg.time,false);return;}
  if(msg.type==="state"){const tile=$(`[data-peer="${CSS.escape(msg.from)}"]`);if(tile){tile.querySelector(".tile-state").textContent=`${msg.muted?"Mic off":"Mic on"} · ${msg.cameraOff?"Camera off":"Camera on"}`;tile.dataset.name=msg.name||"Guest";}renderPeople();return;}
  if(msg.type==="reaction"){toast(`${msg.name||"A participant"} reacted ${msg.emoji||"👏"}`);return;}
@@ -384,8 +559,11 @@ async function makePeer(peerId,initiator){
  if(state.peers.has(peerId))return state.peers.get(peerId);
  const pc=new RTCPeerConnection(rtcConfig);state.peers.set(peerId,pc);state.peerNames.set(peerId,`Guest ${state.peers.size+1}`);
  if(state.localStream){
-  for(const track of state.localStream.getTracks()){
-   const sender=pc.addTrack(track,state.localStream);
+  const screenTrack=state.screenSharing?state.screenStream?.getVideoTracks()[0]:null;
+  const tracks=state.localStream.getTracks().filter(track=>track.kind!=="video"||!screenTrack).map(track=>({track,stream:state.localStream}));
+  if(screenTrack)tracks.push({track:screenTrack,stream:state.screenStream});
+  for(const {track,stream} of tracks){
+   const sender=pc.addTrack(track,stream);
    if(track.kind==="video")await preferVideoResolution(sender);
   }
  }
@@ -394,6 +572,11 @@ async function makePeer(peerId,initiator){
  pc.onconnectionstatechange=()=>{if(pc.connectionState==="failed")toast("A peer connection failed. A TURN server may be needed on this network.");};
  if(initiator){try{const offer=await pc.createOffer();await pc.setLocalDescription(offer);sendSignal({type:"offer",target:peerId,description:pc.localDescription});}catch(e){console.error(e);}}
  renderPeople();return pc;
+}
+async function flushPendingIce(peerId,pc){
+ for(const candidate of takePendingIceCandidates(state.pendingIce,peerId)){
+  try{await pc.addIceCandidate(new RTCIceCandidate(candidate));}catch(error){console.warn("Queued ICE candidate ignored.",error);}
+ }
 }
 function addVideoTile(id,name,stream,local){
  const old=$(`[data-peer="${CSS.escape(id)}"]`);if(old)old.remove();
@@ -415,7 +598,7 @@ function setVideoStream(video,stream,fallback,notifyOnFailure=false){
   if(notifyOnFailure)toast("Camera is connected, but the preview could not play. Check browser playback permissions and retry the camera.");
  });
 }
-function removePeer(id){const pc=state.peers.get(id);if(pc){pc.close();state.peers.delete(id);}state.peerNames.delete(id);$(`[data-peer="${CSS.escape(id)}"]`)?.remove();renderPeople();}
+function removePeer(id){const pc=state.peers.get(id);if(pc){pc.close();state.peers.delete(id);}clearPendingIceCandidates(state.pendingIce,id);state.peerNames.delete(id);$(`[data-peer="${CSS.escape(id)}"]`)?.remove();renderPeople();}
 function renderPeople(){
  const entries=[{id:state.participantId,name:state.displayName,local:true},...Array.from(state.peers.keys()).map(id=>({id,name:state.peerNames.get(id)||"Guest",local:false}))];
  $("#peopleList").innerHTML=entries.map(p=>`<div class="person-row"><span class="person-avatar">${escapeHtml(p.name.charAt(0).toUpperCase())}</span><div>${escapeHtml(p.name)}${p.local?" (You)":""}<small>${p.local?"Meeting participant":"Connected participant"}</small></div></div>`).join("");
@@ -441,7 +624,7 @@ async function stopScreenShare(){
  const tile=$(`[data-peer="${CSS.escape(state.participantId)}"]`);if(tile){tile.querySelector("video").srcObject=state.localStream||null;tile.querySelector(".tile-name").textContent=`${state.displayName} (You)`;tile.querySelector(".avatar-fallback").style.display=state.cameraOff||!cameraTrack?"grid":"none";}
  $("#shareScreen").classList.remove("active");$("#shareScreen").querySelector("small").textContent="Share screen";$("#shareScreen").title="Share screen";$("#shareScreen").setAttribute("aria-label","Share screen");announce("Screen sharing has stopped.");
 }
-$("#copyInvite").onclick=async()=>{try{await navigator.clipboard.writeText(`${location.origin}/?meeting=${state.meeting.code}`);toast("Invitation link copied.");}catch{toast(`Meeting code: ${state.meeting.code}`);}};
+$("#copyInvite").onclick=async()=>{try{await navigator.clipboard.writeText(`${inviteOrigin()}/?meeting=${state.meeting.code}`);toast("Invitation link copied.");}catch{toast(`Meeting code: ${state.meeting.code}`);}};
 $("#chatForm").addEventListener("submit",e=>{e.preventDefault();const input=$("#chatInput"),message=input.value.trim();if(!message)return;const msg={type:"chat",name:state.displayName,message,time:new Date().toISOString()};appendChat(msg.name,msg.message,msg.time,true);sendSignal(msg);input.value="";});
 function appendChat(name,message,time,own){const empty=$("#chatMessages .chat-empty");empty?.remove();const item=document.createElement("div");item.className="chat-message";const b=document.createElement("b");b.textContent=name;const t=document.createElement("span");t.className="message-time";t.textContent=new Date(time||Date.now()).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"});b.append(t);const body=document.createElement("div");body.textContent=message;item.append(b,body);$("#chatMessages").append(item);$("#chatMessages").scrollTop=$("#chatMessages").scrollHeight;}
 $$(".panel-tab").forEach(btn=>btn.onclick=()=>{ $$(".panel-tab").forEach(b=>b.classList.toggle("active",b===btn));["chat","people","notes"].forEach(name=>$("#"+name+"Panel").hidden=name!==btn.dataset.panel);});
@@ -469,14 +652,15 @@ async function leaveMeeting(){
  if(state.recorder&&state.recorder.state!=="inactive")state.recorder.stop();
  if(state.screenSharing)await stopScreenShare();
  sendSignal({type:"leave",name:state.displayName});
- if(state.ws){state.ws.close();state.ws=null;}
- for(const pc of state.peers.values())pc.close();state.peers.clear();
+ state.intentionalDisconnect=true;state.joined=false;clearReconnectTimer();clearReconnectResetTimer();
+ if(state.ws){const socket=state.ws;state.ws=null;socket.close();}
+  for(const pc of state.peers.values())pc.close();state.peers.clear();state.pendingIce.clear();
  state.localStream?.getTracks().forEach(t=>t.stop());state.localStream=null;
  state.screenStream?.getTracks().forEach(t=>t.stop());state.screenStream=null;
- state.joined=false;meetingShell.hidden=true;meetingShell.classList.remove("focus-active","recording");document.body.style.overflow="";
+ meetingShell.hidden=true;meetingShell.classList.remove("focus-active","recording");document.body.style.overflow="";
  state.meeting=null;history.replaceState(null,"",location.pathname);toast("You left the meeting.");
  await loadMeetings();
 }
-window.addEventListener("beforeunload",()=>{state.localStream?.getTracks().forEach(t=>t.stop());state.screenStream?.getTracks().forEach(t=>t.stop());if(state.ws)state.ws.close();});
+window.addEventListener("beforeunload",()=>{state.intentionalDisconnect=true;state.joined=false;clearReconnectTimer();clearReconnectResetTimer();state.localStream?.getTracks().forEach(t=>t.stop());state.screenStream?.getTracks().forEach(t=>t.stop());if(state.ws)state.ws.close();});
 const urlMeeting=new URLSearchParams(location.search).get("meeting");
 if(urlMeeting)joinForm(urlMeeting);
