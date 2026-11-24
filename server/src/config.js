@@ -103,6 +103,27 @@ const googleRedirectUri = resolveGoogleRedirectUri(configuredGoogleRedirectUri, 
   googleEnabled: Boolean(googleClientId)
 });
 const smtpPortValue = envValue("SMTP_PORT");
+const emailProvider = (envValue("EMAIL_PROVIDER") || "smtp").toLowerCase();
+if (!["smtp", "resend"].includes(emailProvider)) {
+  throw new Error("EMAIL_PROVIDER must be either smtp or resend.");
+}
+const resendApiKey = envValue("RESEND_API_KEY");
+const resendFrom = envValue("RESEND_FROM");
+if (emailProvider === "resend" && (!resendApiKey || !resendFrom)) {
+  throw new Error("RESEND_API_KEY and RESEND_FROM are required when EMAIL_PROVIDER is resend.");
+}
+const cloudinary = {
+  cloudName: envValue("CLOUDINARY_CLOUD_NAME"),
+  apiKey: envValue("CLOUDINARY_API_KEY"),
+  apiSecret: envValue("CLOUDINARY_API_SECRET")
+};
+const configuredCloudinaryFields = Object.values(cloudinary).filter(Boolean).length;
+if (configuredCloudinaryFields > 0 && configuredCloudinaryFields !== 3) {
+  throw new Error("Configure CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET together.");
+}
+if (cloudinary.cloudName && !/^[A-Za-z0-9_-]{1,128}$/.test(cloudinary.cloudName)) {
+  throw new Error("CLOUDINARY_CLOUD_NAME has an invalid format.");
+}
 const port = Number(envValue("PORT") || 8000);
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
   throw new Error("PORT must be a valid TCP port number.");
@@ -128,6 +149,16 @@ export const config = Object.freeze({
     password: envValue("SMTP_PASSWORD"),
     from: envValue("SMTP_FROM"),
     testRecipient: envValue("SMTP_TEST_TO")
+  }),
+  email: Object.freeze({
+    provider: emailProvider,
+    resendApiKey,
+    resendFrom,
+    testRecipient: envValue("EMAIL_TEST_TO") || envValue("SMTP_TEST_TO")
+  }),
+  cloudinary: Object.freeze({
+    ...cloudinary,
+    enabled: configuredCloudinaryFields === 3
   }),
   sessionCookie: "meetflow_session"
 });

@@ -9,6 +9,7 @@ import { Meeting, User } from "./models.js";
 import { verifySessionToken } from "./security.js";
 import { attachRoomSignaling } from "./signaling.js";
 import { closeServersGracefully } from "./lifecycle.js";
+import { summarizeMongoConnectionError } from "./mongo-diagnostics.js";
 
 const server = createServer(app);
 const webSocketServer = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
@@ -82,11 +83,12 @@ async function start() {
 }
 
 start().catch(error => {
-  console.error(
-    "Meetflow could not connect to MongoDB. Check that the Atlas cluster is running, the database user's credentials are valid, and Atlas Network Access allows this Render service's outbound IP addresses.",
-    error?.name || "Error",
-    error?.code || ""
-  );
+  if (config.nodeEnv === "production") {
+    console.error("Meetflow could not connect to MongoDB. Check cluster availability, database-user credentials, and Atlas Network Access for this Render service.");
+  } else {
+    console.error("Meetflow could not connect to MongoDB from this laptop. Check that the cluster is active, the database user in the local .env is valid, and Atlas Network Access allows this laptop's current public IP. Also check VPN, firewall, and DNS settings.");
+  }
+  console.error("MongoDB connection details:", summarizeMongoConnectionError(error));
   process.exitCode = 1;
 });
 

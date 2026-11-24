@@ -6,6 +6,7 @@ import { authRouter, requireAuth } from "./auth.js";
 import { config } from "./config.js";
 import { createCorsMiddleware } from "./cors.js";
 import { Meeting } from "./models.js";
+import { profileRouter } from "./profile.js";
 import { verifySessionToken } from "./security.js";
 
 export const MAX_ROOM_PARTICIPANTS = 100;
@@ -61,6 +62,7 @@ app.get("/api/health", (_req, res) => {
   });
 });
 app.use("/api/auth", authRouter);
+app.use("/api/profile", profileRouter);
 app.get("/static/runtime-config.js", (_req, res) => {
   const runtimeConfig = JSON.stringify({
     apiBaseUrl: config.apiBaseUrl,

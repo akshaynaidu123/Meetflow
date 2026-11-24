@@ -48,6 +48,11 @@ test("meeting API requires authentication and marks private responses non-cachea
   assert.equal(response.status, 401);
   assert.equal(response.headers.get("cache-control"), "no-store");
   assert.deepEqual(await response.json(), { detail: "Please sign in to continue." });
+
+  const profile = await fetch(`${harness.baseUrl}/api/profile`);
+  assert.equal(profile.status, 401);
+  assert.equal(profile.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await profile.json(), { detail: "Please sign in to continue." });
 });
 
 test("invalid JSON API bodies return a non-cacheable 400 response", async t => {
@@ -86,4 +91,17 @@ test("Render serves the meeting ES modules with JavaScript content types", async
     assert.equal(response.status, 200, asset);
     assert.match(response.headers.get("content-type"), /javascript/i, asset);
   }
+});
+
+test("meeting workspace exposes profile settings and calls the protected profile APIs", async t => {
+  const harness = await openAppHarness();
+  t.after(() => harness.close());
+
+  const page = await fetch(`${harness.baseUrl}/static/index.html`).then(response => response.text());
+  const client = await fetch(`${harness.baseUrl}/static/app.js`).then(response => response.text());
+  assert.match(page, /id="openProfile"/);
+  assert.match(client, /\/api\/profile/);
+  assert.match(client, /\/api\/profile\/avatar/);
+  assert.match(client, /\/api\/profile\/password\/change/);
+  assert.match(client, /credentials:"include"/);
 });

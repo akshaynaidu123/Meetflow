@@ -131,6 +131,9 @@ async function closeHarness(harness) {
 }
 
 async function post(baseUrl, route, body) {
+  if (route === "/request-otp" && body?.intent === "register" && !Object.hasOwn(body, "termsAccepted")) {
+    body = { ...body, termsAccepted: true };
+  }
   return fetch(`${baseUrl}${route}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -317,6 +320,22 @@ test("registration sends an OTP without exposing it and verifies before creating
   assert.equal((await verified.json()).user.displayName, "Alex");
   assert.equal(harness.users.length, 1);
   assert.equal(harness.users[0].email, "alex@example.com");
+  assert.ok(harness.users[0].termsAcceptedAt instanceof Date);
+});
+
+test("new registration rejects an unchecked terms acceptance before requesting OTP", async t => {
+  let deliveryCalled = false;
+  const harness = await openHarness(async () => { deliveryCalled = true; });
+  t.after(() => closeHarness(harness));
+
+  const response = await post(harness.baseUrl, "/request-otp", {
+    intent: "register", identifier: "consent@example.com", displayName: "Consent", termsAccepted: false
+  });
+  assert.equal(response.status, 400);
+  assert.match((await response.json()).detail, /Accept the Terms/);
+  assert.equal(deliveryCalled, false);
+  assert.equal(harness.challenges.size, 0);
+  assert.equal(harness.users.length, 0);
 });
 
 test("expired OTPs are rejected and duplicate registration does not send another code", async t => {
@@ -469,6 +488,54 @@ test("password accounts verify email, authenticate, and reset passwords", async 
     identifier: "taylor@example.com", password: "fresh123"
   });
   assert.equal(newLogin.status, 200);
+});
+
+test("a Google-only account cannot password-login without creating or assigning a password", async t => {
+  const harness = await openHarness();
+  t.after(() => closeHarness(harness));
+  const account = await harness.UserModel.create({
+    displayName: "Google Member", email: "google.member@example.com", googleId: "google-member-id", verifiedAt: new Date()
+  });
+
+  const response = await post(harness.baseUrl, "/password/login", {
+    identifier: account.email, password: "unknown-password"
+  });
+  assert.equal(response.status, 401);
+  assert.equal(response.headers.get("set-cookie"), null);
+  assert.equal(harness.users.length, 1);
+  assert.equal(harness.users[0].googleId, "google-member-id");
+  assert.equal(harness.users[0].passwordHash, undefined);
+});
+
+test("an unverified password account cannot create a login session", async t => {
+  const harness = await openHarness();
+  t.after(() => closeHarness(harness));
+  const passwordHash = await security.hashPassword("unverified-password");
+  const account = await harness.UserModel.create({
+    displayName: "Unverified Member", email: "unverified@example.com", passwordHash
+  });
+
+  const response = await post(harness.baseUrl, "/password/login", {
+    identifier: account.email, password: "unverified-password"
+  });
+  assert.equal(response.status, 403);
+  assert.equal(response.headers.get("set-cookie"), null);
+  assert.equal(harness.users[0].googleId, undefined);
+});
+
+test("password-reset requests do not reveal account existence when delivery fails", async t => {
+  const harness = await openHarness(undefined, async () => { throw new Error("mail provider internal details"); });
+  t.after(() => closeHarness(harness));
+  await harness.UserModel.create({
+    displayName: "Reset Member", email: "reset.member@example.com", googleId: "reset-google-id", verifiedAt: new Date()
+  });
+
+  const known = await post(harness.baseUrl, "/password/reset-request", { identifier: "reset.member@example.com" });
+  const unknown = await post(harness.baseUrl, "/password/reset-request", { identifier: "unknown.member@example.com" });
+  assert.equal(known.status, 200);
+  assert.equal(unknown.status, 200);
+  assert.deepEqual(await known.json(), await unknown.json());
+  assert.equal(harness.resets.size, 0);
 });
 
 test("password hashing rejects weak passwords and verifies stored hashes", async () => {

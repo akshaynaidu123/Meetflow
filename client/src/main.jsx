@@ -231,7 +231,7 @@ function RegisterPage() {
     setBusy(true);
     setError("");
     try {
-      await requestApi("/api/auth/request-otp", { intent: "register", displayName: name.trim(), identifier: email.trim(), password });
+      await requestApi("/api/auth/request-otp", { intent: "register", displayName: name.trim(), identifier: email.trim(), password, termsAccepted: agree });
       const query = new URLSearchParams({ intent: "register", email: email.trim(), name: name.trim() });
       location.assign(`/verify-email?${query}`);
     } catch (reason) {

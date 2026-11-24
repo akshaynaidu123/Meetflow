@@ -32,6 +32,7 @@ const controlIcons = {
 };
 const backdrop = $("#modalBackdrop"), modalContent = $("#modalContent");
 const meetingShell = $("#meetingShell");
+let modalReturnFocus = null;
 const rtcConfig = {iceServers:[{urls:"stun:stun.l.google.com:19302"}]};
 const heroDemoVideo = $(".hero-demo-video");
 const reducedMotionPreference = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -127,10 +128,19 @@ async function api(url, options={}) {
   const res = await fetch(apiEndpoint(url),{headers:{"Content-Type":"application/json"},credentials:"include",cache:"no-store",...options});
   return parseApiResponse(res);
 }
-function openModal(html){modalContent.innerHTML=html;backdrop.hidden=false;}
-function closeModal(){backdrop.hidden=true;modalContent.innerHTML="";}
+function openModal(html){if(backdrop.hidden)modalReturnFocus=document.activeElement;modalContent.innerHTML=html;backdrop.hidden=false;requestAnimationFrame(()=>$("#closeModal")?.focus());}
+function closeModal(){backdrop.hidden=true;modalContent.innerHTML="";if(modalReturnFocus?.isConnected)modalReturnFocus.focus();modalReturnFocus=null;}
 $("#closeModal").addEventListener("click",closeModal);
 backdrop.addEventListener("click",e=>{if(e.target===backdrop)closeModal();});
+backdrop.addEventListener("keydown",event=>{
+ if(event.key==="Escape"){event.preventDefault();closeModal();return;}
+ if(event.key!=="Tab")return;
+ const focusable=$$("button:not([disabled]),a[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex='-1'])",backdrop).filter(element=>element.getClientRects().length);
+ if(!focusable.length)return;
+ const first=focusable[0],last=focusable[focusable.length-1];
+ if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus();}
+ else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus();}
+});
 function joinForm(code=""){
   openModal(`<div class="section-kicker">WELCOME TO MEETFLOW</div><h2 id="modalTitle">Join a meeting</h2><p>Enter the meeting code and the name you want others to see.</p><form id="joinForm"><div class="form-field"><label for="joinName">Your display name</label><input id="joinName" maxlength="60" required placeholder="e.g. Navya" autocomplete="name"></div><div class="form-field"><label for="joinCode">Meeting code or link</label><input id="joinCode" value="${escapeAttr(code)}" required placeholder="e.g. A1B2C3D4"></div><button class="btn btn-primary" type="submit">Continue to meeting →</button></form>`);
   $("#joinForm").addEventListener("submit",async e=>{
@@ -210,6 +220,98 @@ $("#startMeeting").onclick=()=>createMeeting();$("#startMeeting2").onclick=()=>c
 $("#openJoin").onclick=()=>joinForm();$("#openJoin2").onclick=()=>joinForm();$("#openSchedule").onclick=scheduleForm;
 $("#refreshMeetings").onclick=loadMeetings;
 $("#signOut").onclick=async()=>{try{await api("/api/auth/logout",{method:"POST"});location.replace("/");}catch(error){toast(`Couldn't sign out: ${error.message}`);}};
+
+function setProfileShortcut(profile){
+ const button=$("#openProfile"),avatar=$("#profileTriggerAvatar"),name=$("#profileTriggerName");
+ if(!button||!profile)return;
+ const label=(profile.displayName||profile.email||"Profile").trim();
+ name.textContent=label.split(/\s+/)[0]||"Profile";
+ avatar.innerHTML=`<span>${escapeHtml((label[0]||"M").toUpperCase())}</span>`;
+ if(profile.avatarUrl&&profile.avatarUrl.startsWith("https://res.cloudinary.com/"))avatar.innerHTML=`<img src="${escapeAttr(profile.avatarUrl)}" alt="">`;
+ button.hidden=false;
+}
+async function getProfile(){
+ const result=await api("/api/profile");
+ setProfileShortcut(result.profile);
+ return result.profile;
+}
+function profileMarkup(profile){
+ const authLabels={google:"Google",password:"Email and password","email-code":"Email code"};
+ const methods=(profile.authMethods||[]).map(method=>authLabels[method]||"Email").join(" · ")||"Email";
+ const created=profile.createdAt?new Date(profile.createdAt).toLocaleDateString(undefined,{year:"numeric",month:"long",day:"numeric"}):"Not available";
+ const initials=(profile.displayName||profile.email||"M").trim().charAt(0).toUpperCase()||"M";
+ const forgotUrl=new URL("/forgot-password",runtimeConfig.clientOrigin||location.origin).href;
+ const avatar=profile.avatarUrl&&profile.avatarUrl.startsWith("https://res.cloudinary.com/")
+  ?`<img id="profilePhotoPreview" src="${escapeAttr(profile.avatarUrl)}" alt="Profile photo">`
+  :`<span id="profilePhotoInitial" aria-hidden="true">${escapeHtml(initials)}</span>`;
+ return `<div class="section-kicker">ACCOUNT SETTINGS</div><h2 id="modalTitle">Your profile</h2><p>Manage your personal information and account security.</p>
+  <div class="profile-settings">
+   <section class="profile-settings-section" aria-labelledby="profilePersonalTitle"><h3 id="profilePersonalTitle">Personal information</h3>
+    <form id="profileForm"><div class="profile-identity"><div class="profile-photo-preview" id="profilePhotoPreviewWrap">${avatar}</div><div><b>${escapeHtml(profile.displayName||"Meetflow member")}</b><small>${profile.emailVerified?"Verified email":"Email not verified"}</small></div></div>
+     <div class="form-field"><label for="profileDisplayName">Full name</label><input id="profileDisplayName" name="displayName" value="${escapeAttr(profile.displayName||"")}" maxlength="60" autocomplete="name" required></div>
+     <div class="form-field"><label for="profileEmail">Email address</label><input id="profileEmail" type="email" value="${escapeAttr(profile.email||"")}" readonly aria-describedby="profileEmailHelp"><small id="profileEmailHelp">Email changes require a separate verification flow.</small></div>
+     <div class="profile-facts"><div><span>Account created</span><b>${escapeHtml(created)}</b></div><div><span>Sign-in methods</span><b>${escapeHtml(methods)}</b></div></div>
+     <div class="profile-form-actions"><button class="btn btn-primary" id="saveProfile" type="submit">Save personal information</button><button class="btn btn-ghost" id="cancelProfileEdit" type="button">Cancel</button></div>
+    </form>
+   </section>
+   <section class="profile-settings-section" aria-labelledby="profilePhotoTitle"><h3 id="profilePhotoTitle">Profile photo</h3><p>Choose a JPEG, PNG, or WebP image up to 5 MB.</p>
+    <form id="profileAvatarForm"><div class="form-field"><label for="profileAvatarFile">Choose a photo</label><input id="profileAvatarFile" type="file" accept="image/jpeg,image/png,image/webp"><small id="profilePhotoStatus" aria-live="polite">A preview appears before upload.</small></div>
+     <div class="profile-photo-actions"><button class="btn btn-secondary" id="uploadProfilePhoto" type="submit" disabled>Upload photo</button>${profile.avatarUrl?'<button class="btn btn-ghost" id="removeProfilePhoto" type="button">Remove photo</button>':""}</div>
+    </form>
+   </section>
+   <section class="profile-settings-section" aria-labelledby="profileSecurityTitle"><h3 id="profileSecurityTitle">Password and security</h3>
+    ${profile.hasPassword?`<form id="changeProfilePassword"><div class="form-field"><label for="profileCurrentPassword">Current password</label><input id="profileCurrentPassword" type="password" autocomplete="current-password" required></div><div class="form-field"><label for="profileNewPassword">New password</label><input id="profileNewPassword" type="password" minlength="8" maxlength="128" autocomplete="new-password" required></div><div class="form-field"><label for="profileConfirmPassword">Confirm new password</label><input id="profileConfirmPassword" type="password" minlength="8" maxlength="128" autocomplete="new-password" required></div><label class="profile-password-toggle"><input id="showProfilePasswords" type="checkbox"> Show passwords</label><p class="profile-form-message" id="profilePasswordMessage" aria-live="polite"></p><button class="btn btn-primary" id="changePasswordButton" type="submit">Change password</button></form>`:`<p>This account currently signs in with ${profile.authMethods?.includes("google")?"Google or email code":"email code"}. To set an email password, use the verified password-recovery flow.</p><a class="btn btn-secondary" href="${escapeAttr(forgotUrl)}">Set or reset password</a>`}
+   </section>
+   <section class="profile-settings-section" aria-labelledby="profileAccountTitle"><h3 id="profileAccountTitle">Account and session</h3><p>Your account session is active in this browser. Signing out clears this browser's session cookie.</p><button class="btn btn-ghost" id="profileSignOut" type="button">Sign out</button></section>
+  </div>`;
+}
+function showProfileModal(profile){
+ openModal(profileMarkup(profile));
+ setProfileShortcut(profile);
+ const profileForm=$("#profileForm");
+ $("#cancelProfileEdit").addEventListener("click",closeModal);
+ profileForm.addEventListener("submit",async event=>{
+  event.preventDefault();const button=$("#saveProfile");button.disabled=true;button.setAttribute("aria-busy","true");
+  try{const result=await api("/api/profile",{method:"PATCH",body:JSON.stringify({displayName:$("#profileDisplayName").value.trim()})});showProfileModal(result.profile);toast("Profile updated.");}
+  catch(error){toast(error.message);button.disabled=false;button.removeAttribute("aria-busy");}
+ });
+ const photoForm=$("#profileAvatarForm"),fileInput=$("#profileAvatarFile"),uploadButton=$("#uploadProfilePhoto"),photoStatus=$("#profilePhotoStatus");
+ let selectedFile=null,previewUrl=null;
+ fileInput.addEventListener("change",()=>{
+  selectedFile=fileInput.files?.[0]||null;
+  if(previewUrl)URL.revokeObjectURL(previewUrl);previewUrl=null;
+  if(!selectedFile){uploadButton.disabled=true;photoStatus.textContent="A preview appears before upload.";return;}
+  if(!["image/jpeg","image/png","image/webp"].includes(selectedFile.type)||selectedFile.size>5*1024*1024){selectedFile=null;fileInput.value="";uploadButton.disabled=true;photoStatus.textContent="Choose a JPEG, PNG, or WebP image up to 5 MB.";return;}
+  previewUrl=URL.createObjectURL(selectedFile);const wrap=$("#profilePhotoPreviewWrap");wrap.innerHTML=`<img id="profilePhotoPreview" src="${escapeAttr(previewUrl)}" alt="Selected profile photo preview">`;
+  uploadButton.disabled=false;photoStatus.textContent=`Preview ready: ${selectedFile.name} (${(selectedFile.size/1024/1024).toFixed(2)} MB).`;
+ });
+ photoForm.addEventListener("submit",async event=>{
+  event.preventDefault();if(!selectedFile)return;
+  uploadButton.disabled=true;uploadButton.setAttribute("aria-busy","true");photoStatus.textContent="Uploading profile photo…";
+  try{const response=await fetch(apiEndpoint("/api/profile/avatar"),{method:"POST",credentials:"include",cache:"no-store",headers:{"Content-Type":selectedFile.type},body:selectedFile});const result=await parseApiResponse(response);if(previewUrl)URL.revokeObjectURL(previewUrl);showProfileModal(result.profile);toast("Profile photo updated.");}
+  catch(error){photoStatus.textContent=error.message;uploadButton.disabled=false;uploadButton.removeAttribute("aria-busy");}
+ });
+ $("#removeProfilePhoto")?.addEventListener("click",async()=>{
+  if(!window.confirm("Remove your profile photo?"))return;
+  const button=$("#removeProfilePhoto");button.disabled=true;button.setAttribute("aria-busy","true");
+  try{const result=await api("/api/profile/avatar",{method:"DELETE"});showProfileModal(result.profile);toast("Profile photo removed.");}
+  catch(error){toast(error.message);button.disabled=false;button.removeAttribute("aria-busy");}
+ });
+ $("#showProfilePasswords")?.addEventListener("change",event=>["#profileCurrentPassword","#profileNewPassword","#profileConfirmPassword"].forEach(selector=>$(selector).type=event.target.checked?"text":"password"));
+ $("#changeProfilePassword")?.addEventListener("submit",async event=>{
+  event.preventDefault();const button=$("#changePasswordButton"),message=$("#profilePasswordMessage");button.disabled=true;button.setAttribute("aria-busy","true");message.textContent="";
+  try{await api("/api/profile/password/change",{method:"POST",body:JSON.stringify({currentPassword:$("#profileCurrentPassword").value,newPassword:$("#profileNewPassword").value,confirmPassword:$("#profileConfirmPassword").value})});event.currentTarget.reset();message.textContent="Password changed successfully.";button.disabled=false;button.removeAttribute("aria-busy");toast("Password changed.");}
+  catch(error){message.textContent=error.message;button.disabled=false;button.removeAttribute("aria-busy");}
+ });
+ $("#profileSignOut").onclick=()=>$("#signOut").click();
+}
+$("#openProfile")?.addEventListener("click",async()=>{
+ const button=$("#openProfile");button.disabled=true;button.setAttribute("aria-busy","true");
+ try{showProfileModal(await getProfile());}
+ catch(error){toast(error.message);if(error.status===401)button.hidden=true;}
+ finally{button.disabled=false;button.removeAttribute("aria-busy");}
+});
+void getProfile().catch(()=>{});
 
 let cachedMeetings=[];
 let activeMeetingFilter="all";
