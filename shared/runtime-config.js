@@ -53,6 +53,23 @@ export function googleAuthUrl(apiBaseUrl, pageOrigin) {
   return loginUrl.toString();
 }
 
+export function safeMeetingDestination(value, pageOrigin) {
+  if (typeof value !== "string" || !value.startsWith("/") || value.startsWith("//")) return "";
+  let page;
+  let target;
+  try {
+    page = new URL(pageOrigin);
+    target = new URL(value, page);
+  } catch {
+    return "";
+  }
+  if (target.origin !== page.origin || target.pathname !== "/meetings") return "";
+  const params = [...target.searchParams.entries()];
+  if (params.length === 0) return "/meetings";
+  if (params.length !== 1 || params[0][0] !== "meeting" || !/^[A-Za-z0-9]{8}$/.test(params[0][1])) return "";
+  return `/meetings?meeting=${encodeURIComponent(params[0][1].toUpperCase())}`;
+}
+
 export function resolveGoogleRedirectUri(configuredValue, clientOrigin, {
   isProduction = false,
   googleEnabled = true

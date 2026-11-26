@@ -4,7 +4,7 @@ import {
   ArrowLeft, ArrowRight, AudioLines, Check, Eye, EyeOff, LockKeyhole, Mail,
   MessageCircle, ShieldCheck, Sparkles, Users, Video
 } from "lucide-react";
-import { apiUrl, apiUrlForPage, googleAuthUrl, normalizeApiBaseUrl } from "../../shared/runtime-config.js";
+import { apiUrl, apiUrlForPage, googleAuthUrl, normalizeApiBaseUrl, safeMeetingDestination } from "../../shared/runtime-config.js";
 import { parseApiResponse } from "../../shared/api-response.js";
 import "./style.css";
 
@@ -21,21 +21,23 @@ async function requestApi(path, body) {
   return parseApiResponse(response);
 }
 
-function dashboardDestination() {
+function dashboardPath() {
   const query = new URLSearchParams(location.search);
-  const next = query.get("next");
-  if (next?.startsWith("/") && !next.startsWith("//")) {
-    return /^\/meetings(?:[?#]|$)/.test(next) && apiBaseUrl
-      ? apiUrl(next, apiBaseUrl)
-      : next;
-  }
+  const next = safeMeetingDestination(query.get("next"), location.origin);
+  if (next) return next;
   const code = query.get("meeting");
-  const destination = code ? `/meetings?meeting=${encodeURIComponent(code)}` : "/meetings";
-  return apiBaseUrl ? apiUrl(destination, apiBaseUrl) : destination;
+  return code && /^[A-Za-z0-9]{8}$/.test(code)
+    ? `/meetings?meeting=${encodeURIComponent(code.toUpperCase())}`
+    : "/meetings";
+}
+
+function dashboardDestination() {
+  const path = dashboardPath();
+  return apiBaseUrl ? apiUrl(path, apiBaseUrl) : path;
 }
 
 function welcomeDestination(returning = false) {
-  const query = new URLSearchParams({ next: dashboardDestination() });
+  const query = new URLSearchParams({ next: dashboardPath() });
   if (returning) query.set("returning", "1");
   return `/welcome?${query}`;
 }

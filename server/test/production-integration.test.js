@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { apiUrl, apiUrlForPage, createRuntimeConfig, googleAuthUrl, meetingWebSocketUrl, resolveGoogleRedirectUri, validateApiBaseUrlForBuild } from "../../shared/runtime-config.js";
+import { apiUrl, apiUrlForPage, createRuntimeConfig, googleAuthUrl, meetingWebSocketUrl, resolveGoogleRedirectUri, safeMeetingDestination, validateApiBaseUrlForBuild } from "../../shared/runtime-config.js";
 import { parseApiResponse } from "../../shared/api-response.js";
 import { createCorsMiddleware } from "../src/cors.js";
 
@@ -63,6 +63,28 @@ test("hosted Google Sign-In starts directly on the configured Render backend", (
 
   const local = new URL(googleAuthUrl("", "http://127.0.0.1:5173"));
   assert.equal(local.href, "http://127.0.0.1:5173/api/auth/google?return_origin=http%3A%2F%2F127.0.0.1%3A5173");
+});
+
+test("post-auth next destinations are limited to same-origin meeting paths", () => {
+  const origin = "https://meetflow.example.com";
+  const backslashRedirect = "/" + String.fromCharCode(92) + "attacker.example/path";
+  assert.equal(new URL(backslashRedirect, origin).origin, "https://attacker.example");
+  assert.equal(safeMeetingDestination(backslashRedirect, origin), "");
+  assert.equal(safeMeetingDestination("/meetings", origin), "/meetings");
+  assert.equal(safeMeetingDestination("/meetings?meeting=ab12cd34", origin), "/meetings?meeting=AB12CD34");
+  for (const value of [
+    "//attacker.example/path",
+    "/\\\\attacker.example/path",
+    "/" + String.fromCharCode(92) + "attacker.example/path",
+    "/meetings\\@attacker.example/path",
+    "/%5c%5cattacker.example/path",
+    "https://attacker.example/path",
+    "/login",
+    "/meetings?meeting=BAD&next=https://attacker.example",
+    "/meetings?meeting=short"
+  ]) {
+    assert.equal(safeMeetingDestination(value, origin), "", `expected rejection for ${JSON.stringify(value)}`);
+  }
 });
 
 test("production Google callback requires the configured public backend URI and keeps local dev fallback", () => {

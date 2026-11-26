@@ -105,3 +105,14 @@ test("meeting workspace exposes profile settings and calls the protected profile
   assert.match(client, /\/api\/profile\/password\/change/);
   assert.match(client, /credentials:"include"/);
 });
+
+test("meeting workspace copy does not promise account-free access or unverified room capacity", async t => {
+  const harness = await openAppHarness();
+  t.after(() => harness.close());
+
+  const page = await fetch(`${harness.baseUrl}/static/index.html`).then(response => response.text());
+  assert.doesNotMatch(page, /No account needed/i);
+  assert.doesNotMatch(page, /No account required/i);
+  assert.doesNotMatch(page, /100\+ people/i);
+  assert.match(page, /Sign in securely · Invite your team/);
+});
