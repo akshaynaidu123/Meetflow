@@ -4,7 +4,7 @@ import {
   ArrowLeft, ArrowRight, AudioLines, Check, Eye, EyeOff, LockKeyhole, Mail,
   MessageCircle, ShieldCheck, Sparkles, Users, Video
 } from "lucide-react";
-import { apiUrl, apiUrlForPage, googleAuthUrl, normalizeApiBaseUrl, safeMeetingDestination } from "../../shared/runtime-config.js";
+import { apiUrl, apiUrlForPage, consumePasswordResetToken, googleAuthUrl, normalizeApiBaseUrl, safeMeetingDestination } from "../../shared/runtime-config.js";
 import { parseApiResponse } from "../../shared/api-response.js";
 import "./style.css";
 
@@ -378,12 +378,18 @@ function ForgotPasswordPage() {
 }
 
 function ResetPasswordPage() {
-  const token = new URLSearchParams(location.search).get("token") || "";
+  const [token, setToken] = useState("");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
   const [visible, setVisible] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+
+  useEffect(() => {
+    const result = consumePasswordResetToken(location.href);
+    if (result.token) history.replaceState(history.state, "", result.cleanUrl);
+    setToken(result.token);
+  }, []);
 
   async function submit(event) {
     event.preventDefault();

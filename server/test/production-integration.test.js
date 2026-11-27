@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { apiUrl, apiUrlForPage, createRuntimeConfig, googleAuthUrl, meetingWebSocketUrl, resolveGoogleRedirectUri, safeMeetingDestination, validateApiBaseUrlForBuild } from "../../shared/runtime-config.js";
+import { apiUrl, apiUrlForPage, consumePasswordResetToken, createRuntimeConfig, googleAuthUrl, meetingWebSocketUrl, resolveGoogleRedirectUri, safeMeetingDestination, validateApiBaseUrlForBuild } from "../../shared/runtime-config.js";
 import { parseApiResponse } from "../../shared/api-response.js";
 import { createCorsMiddleware } from "../src/cors.js";
 
@@ -48,10 +48,10 @@ test("API URL selection keeps Vite proxy paths local and refuses Vercel same-ori
 
 test("hosted Google Sign-In starts directly on the configured Render backend", () => {
   const url = new URL(googleAuthUrl(
-    "https://meetflow-ueqh.onrender.com",
+    "https://meetflow-backend.example.com",
     "https://meetflow-eta-indol.vercel.app"
   ));
-  assert.equal(url.origin, "https://meetflow-ueqh.onrender.com");
+  assert.equal(url.origin, "https://meetflow-backend.example.com");
   assert.equal(url.pathname, "/api/auth/google");
   assert.equal(url.searchParams.get("return_origin"), "https://meetflow-eta-indol.vercel.app");
   assert.equal(/127\.0\.0\.1|localhost/i.test(url.toString()), false);
@@ -87,8 +87,20 @@ test("post-auth next destinations are limited to same-origin meeting paths", () 
   }
 });
 
+test("password reset tokens are consumed from fragments and removed from the address", () => {
+  const fragmented = consumePasswordResetToken("https://app.example.com/reset-password?source=email#token=temporary-reset-token");
+  assert.equal(fragmented.token, "temporary-reset-token");
+  assert.equal(fragmented.cleanUrl, "/reset-password?source=email");
+
+  const legacyQuery = consumePasswordResetToken("https://app.example.com/reset-password?token=legacy-reset-token");
+  assert.equal(legacyQuery.token, "legacy-reset-token");
+  assert.equal(legacyQuery.cleanUrl, "/reset-password");
+
+  assert.deepEqual(consumePasswordResetToken("not-a-url"), { token: "", cleanUrl: "" });
+});
+
 test("production Google callback requires the configured public backend URI and keeps local dev fallback", () => {
-  const productionCallback = "https://meetflow-ueqh.onrender.com/api/auth/google/callback";
+  const productionCallback = "https://meetflow-backend.example.com/api/auth/google/callback";
   assert.equal(resolveGoogleRedirectUri(productionCallback, "https://meetflow-eta-indol.vercel.app", {
     isProduction: true,
     googleEnabled: true
@@ -177,6 +189,7 @@ async function openCorsHarness(options) {
   const app = express();
   app.use(createCorsMiddleware(options));
   app.post("/resource", (_req, res) => res.json({ ok: true }));
+  app.post("/api/auth/google/callback", express.urlencoded({ extended: false }), (_req, res) => res.json({ accepted: true }));
   app.get("/oauth/callback", (_req, res) => res.redirect("https://app.example.com/welcome"));
   const server = createServer(app);
   await new Promise((resolve, reject) => {
@@ -233,6 +246,21 @@ test("CORS permits only the configured production origin with credentialed prefl
     body: "{}"
   });
   assert.equal(lookalike.status, 403);
+
+  const googleFormPost = await fetch(`${harness.baseUrl}/api/auth/google/callback`, {
+    method: "POST",
+    headers: { Origin: "https://accounts.google.com", "Content-Type": "application/x-www-form-urlencoded" },
+    body: "state=mock-state&code=mock-code"
+  });
+  assert.equal(googleFormPost.status, 200);
+  assert.equal(googleFormPost.headers.has("access-control-allow-origin"), false);
+
+  const forgedGooglePost = await fetch(`${harness.baseUrl}/api/auth/google/callback`, {
+    method: "POST",
+    headers: { Origin: "https://attacker.example", "Content-Type": "application/x-www-form-urlencoded" },
+    body: "state=mock-state&code=mock-code"
+  });
+  assert.equal(forgedGooglePost.status, 403);
 
   const oauthCallback = await fetch(`${harness.baseUrl}/oauth/callback`, {
     headers: { Origin: "https://accounts.google.com" },

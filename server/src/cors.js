@@ -34,6 +34,11 @@ export function createCorsMiddleware({ clientOrigin, clientOrigins = [], nodeEnv
 
   return (req, res, next) => {
     const origin = req.get("origin");
+    const googleOAuthFormPost = req.method === "POST" &&
+      req.path === "/api/auth/google/callback" &&
+      req.is("application/x-www-form-urlencoded") &&
+      origin === "https://accounts.google.com";
+    if (googleOAuthFormPost) return next();
     if (!origin) {
       if (req.method === "OPTIONS") return res.sendStatus(204);
       return next();

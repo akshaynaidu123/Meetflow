@@ -70,6 +70,26 @@ export function safeMeetingDestination(value, pageOrigin) {
   return `/meetings?meeting=${encodeURIComponent(params[0][1].toUpperCase())}`;
 }
 
+export function consumePasswordResetToken(value) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    return { token: "", cleanUrl: "" };
+  }
+  const fragmentToken = new URLSearchParams(url.hash.slice(1)).get("token") || "";
+  const queryToken = url.searchParams.get("token") || "";
+  const token = fragmentToken || queryToken;
+  if (token) {
+    url.hash = "";
+    url.searchParams.delete("token");
+  }
+  return {
+    token,
+    cleanUrl: `${url.pathname}${url.search}${token ? "" : url.hash}`
+  };
+}
+
 export function resolveGoogleRedirectUri(configuredValue, clientOrigin, {
   isProduction = false,
   googleEnabled = true

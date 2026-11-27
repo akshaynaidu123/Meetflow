@@ -11,7 +11,7 @@ process.env.GOOGLE_CLIENT_ID = "test-google-client-id";
 process.env.GOOGLE_CLIENT_SECRET = "test-google-client-secret";
 process.env.GOOGLE_REDIRECT_URI = "http://127.0.0.1:8000/api/auth/google/callback";
 
-const [{ createAuthRouter }, security, { config }] = await Promise.all([
+const [{ createAuthRouter, googleAuthorizationOptions, isGoogleCallbackMethodAllowed }, security, { config }] = await Promise.all([
   import("../src/auth.js"),
   import("../src/security.js"),
   import("../src/config.js")
@@ -160,7 +160,7 @@ function makeGoogleOAuthClient(profile) {
   };
 }
 
-async function completeGoogleCallback(harness, oauthClient, returnOrigin) {
+async function completeGoogleCallback(harness, oauthClient, returnOrigin, method = "GET") {
   const startUrl = new URL(`${harness.baseUrl}/google`);
   if (returnOrigin) startUrl.searchParams.set("return_origin", returnOrigin);
   const started = await fetch(startUrl, { redirect: "manual" });
@@ -169,14 +169,31 @@ async function completeGoogleCallback(harness, oauthClient, returnOrigin) {
   const cookies = started.headers.getSetCookie().filter(cookie => cookie.startsWith("meetflow_oauth_state=") || cookie.startsWith("meetflow_oauth_origin="));
   assert.ok(cookies.some(cookie => cookie.startsWith("meetflow_oauth_state=")));
   const callbackUrl = new URL(`${harness.baseUrl}/google/callback`);
-  callbackUrl.searchParams.set("state", oauthClient.issuedState);
-  callbackUrl.searchParams.set("code", "mock-google-code");
-  const callback = await fetch(callbackUrl, {
+  const callbackOptions = {
+    method,
     headers: { cookie: cookies.map(cookie => cookie.split(";", 1)[0]).join("; ") },
     redirect: "manual"
-  });
+  };
+  if (method === "POST") {
+    callbackOptions.headers["content-type"] = "application/x-www-form-urlencoded";
+    callbackOptions.body = new URLSearchParams({ state: oauthClient.issuedState, code: "mock-google-code" });
+  } else {
+    callbackUrl.searchParams.set("state", oauthClient.issuedState);
+    callbackUrl.searchParams.set("code", "mock-google-code");
+  }
+  const callback = await fetch(callbackUrl, callbackOptions);
   return callback;
 }
+
+test("Google OAuth uses a form POST callback in production and keeps local development on query callbacks", () => {
+  const production = googleAuthorizationOptions("production-state", "production");
+  assert.equal(production.response_mode, "form_post");
+  assert.equal(production.state, "production-state");
+  assert.equal("response_mode" in googleAuthorizationOptions("local-state", "development"), false);
+  assert.equal(isGoogleCallbackMethodAllowed("GET", "production"), false);
+  assert.equal(isGoogleCallbackMethodAllowed("POST", "production"), true);
+  assert.equal(isGoogleCallbackMethodAllowed("GET", "development"), true);
+});
 
 test("normalizes email addresses", () => {
   assert.equal(security.normalizeEmail("  NAVYA@Example.com "), "navya@example.com");
@@ -286,6 +303,27 @@ test("Google OAuth logs into an existing Google account without creating a dupli
   assert.match(sessionCookie, config.nodeEnv === "production" ? /SameSite=None/i : /SameSite=Lax/i);
   const token = sessionCookie?.match(/meetflow_session=([^;]+)/)?.[1];
   assert.equal(security.verifySessionToken(token, process.env.JWT_SECRET)?.sub, existing._id);
+});
+
+test("Google OAuth form POST callback completes without redirecting code or state back to the browser URL", async t => {
+  const profile = {
+    sub: "google-form-post-user",
+    email: "google.formpost@example.com",
+    email_verified: true,
+    name: "Google Form Post User"
+  };
+  const oauthClient = makeGoogleOAuthClient(profile);
+  const harness = await openHarness(undefined, undefined, oauthClient);
+  t.after(() => closeHarness(harness));
+
+  const callback = await completeGoogleCallback(harness, oauthClient, undefined, "POST");
+  assert.equal(callback.status, 302);
+  const destination = new URL(callback.headers.get("location"));
+  assert.equal(destination.origin, config.clientOrigin);
+  assert.equal(destination.pathname, "/welcome");
+  assert.equal(destination.searchParams.has("code"), false);
+  assert.equal(destination.searchParams.has("state"), false);
+  assert.ok(callback.headers.getSetCookie().some(cookie => cookie.startsWith("meetflow_session=")));
 });
 
 test("registration sends an OTP without exposing it and verifies before creating an account", async t => {
@@ -474,7 +512,9 @@ test("password accounts verify email, authenticate, and reset passwords", async 
 
   const resetRequested = await post(harness.baseUrl, "/password/reset-request", { identifier: "taylor@example.com" });
   assert.equal(resetRequested.status, 200);
-  const token = new URL(resetEmail.resetUrl).searchParams.get("token");
+  const resetUrl = new URL(resetEmail.resetUrl);
+  assert.equal(resetUrl.searchParams.has("token"), false);
+  const token = new URLSearchParams(resetUrl.hash.slice(1)).get("token");
   assert.ok(token);
   const weakReset = await post(harness.baseUrl, "/password/reset", { token, password: "short7!" });
   assert.equal(weakReset.status, 400);
