@@ -104,13 +104,24 @@ const googleRedirectUri = resolveGoogleRedirectUri(configuredGoogleRedirectUri, 
 });
 const smtpPortValue = envValue("SMTP_PORT");
 const emailProvider = (envValue("EMAIL_PROVIDER") || "smtp").toLowerCase();
-if (!["smtp", "resend"].includes(emailProvider)) {
-  throw new Error("EMAIL_PROVIDER must be either smtp or resend.");
+if (!["smtp", "resend", "sendgrid"].includes(emailProvider)) {
+  throw new Error("EMAIL_PROVIDER must be smtp, resend, or sendgrid.");
 }
 const resendApiKey = envValue("RESEND_API_KEY");
 const resendFrom = envValue("RESEND_FROM");
 if (emailProvider === "resend" && (!resendApiKey || !resendFrom)) {
   throw new Error("RESEND_API_KEY and RESEND_FROM are required when EMAIL_PROVIDER is resend.");
+}
+const sendGridApiKey = envValue("SENDGRID_API_KEY");
+const sendGridFrom = envValue("SENDGRID_FROM");
+if (emailProvider === "sendgrid") {
+  const missingSendGridSettings = [
+    ["SENDGRID_API_KEY", sendGridApiKey],
+    ["SENDGRID_FROM", sendGridFrom]
+  ].filter(([, value]) => !value).map(([name]) => name);
+  if (missingSendGridSettings.length) {
+    throw new Error(`${missingSendGridSettings.join(" and ")} ${missingSendGridSettings.length === 1 ? "is" : "are"} required when EMAIL_PROVIDER is sendgrid.`);
+  }
 }
 const cloudinary = {
   cloudName: envValue("CLOUDINARY_CLOUD_NAME"),
@@ -154,6 +165,8 @@ export const config = Object.freeze({
     provider: emailProvider,
     resendApiKey,
     resendFrom,
+    sendGridApiKey,
+    sendGridFrom,
     testRecipient: envValue("EMAIL_TEST_TO") || envValue("SMTP_TEST_TO")
   }),
   cloudinary: Object.freeze({

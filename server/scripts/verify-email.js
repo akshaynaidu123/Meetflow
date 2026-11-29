@@ -8,7 +8,7 @@ try {
   if (result.provider === "smtp") {
     console.log("SMTP connection and authentication verified.");
   } else {
-    console.log("Resend settings are present. This check did not contact the API or verify the API key.");
+    console.log(`${result.provider} settings are present. This check did not contact the API or verify the API key.`);
   }
 
   if (sendTestEmail) {

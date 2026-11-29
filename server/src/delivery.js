@@ -1,6 +1,6 @@
 import nodemailer from "nodemailer";
 import { config } from "./config.js";
-import { createResendSender } from "./email-api.js";
+import { createResendSender, createSendGridSender } from "./email-api.js";
 
 export class DeliveryConfigurationError extends Error {}
 
@@ -48,8 +48,20 @@ function createResendTransport() {
   }
 }
 
+function createSendGridTransport() {
+  try {
+    return {
+      from: config.email.sendGridFrom,
+      send: createSendGridSender({ apiKey: config.email.sendGridApiKey, from: config.email.sendGridFrom })
+    };
+  } catch (error) {
+    throw new DeliveryConfigurationError(error?.message || "SendGrid email is not configured.");
+  }
+}
+
 function createConfiguredEmailSender() {
   if (config.email.provider === "resend") return createResendTransport();
+  if (config.email.provider === "sendgrid") return createSendGridTransport();
   const { smtp, transport } = createSmtpTransport();
   return {
     from: smtp.from,
@@ -75,6 +87,10 @@ export async function verifyEmailProvider() {
   if (config.email.provider === "resend") {
     createResendTransport();
     return { provider: "resend", verified: false };
+  }
+  if (config.email.provider === "sendgrid") {
+    createSendGridTransport();
+    return { provider: "sendgrid", verified: false };
   }
   const { transport } = createSmtpTransport();
   try {
