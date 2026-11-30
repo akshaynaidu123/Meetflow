@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 
 process.env.NODE_ENV = "test";
 process.env.CLIENT_ORIGIN = "http://127.0.0.1:5173";
@@ -93,15 +95,49 @@ test("Render serves the meeting ES modules with JavaScript content types", async
   }
 });
 
-test("meeting workspace exposes profile settings and calls the protected profile APIs", async t => {
+test("Render directs the root to Vercel and protects the meeting page shell from direct static access", async t => {
   const harness = await openAppHarness();
   t.after(() => harness.close());
 
-  const page = await fetch(`${harness.baseUrl}/static/index.html`).then(response => response.text());
+  const root = await fetch(`${harness.baseUrl}/?token=do-not-forward`, { redirect: "manual" });
+  assert.equal(root.status, 302);
+  assert.equal(root.headers.get("location"), "http://127.0.0.1:5173");
+  assert.doesNotMatch(root.headers.get("location"), /token=/);
+
+  const meetingPage = await fetch(`${harness.baseUrl}/meetings?meeting=AB12CD34`, { redirect: "manual" });
+  assert.equal(meetingPage.status, 302);
+  const login = new URL(meetingPage.headers.get("location"));
+  assert.equal(login.origin, "http://127.0.0.1:5173");
+  assert.equal(login.searchParams.get("next"), "/meetings?meeting=AB12CD34");
+
+  const directPage = await fetch(`${harness.baseUrl}/static/index.html`);
+  assert.equal(directPage.status, 404);
+  const encodedDirectPage = await fetch(`${harness.baseUrl}/static/%69ndex.html`);
+  assert.equal(encodedDirectPage.status, 404);
+
+  const obsoleteApi = await fetch(`${harness.baseUrl}/api/legacy`);
+  assert.equal(obsoleteApi.status, 404);
+  assert.deepEqual(await obsoleteApi.json(), { detail: "Route not found." });
+});
+
+test("meeting workspace exposes profile settings and calls the protected profile APIs", async t => {
+  const pagePath = fileURLToPath(new URL("../../app/static/index.html", import.meta.url));
+  const page = await readFile(pagePath, "utf8");
+  const harness = await openAppHarness();
+  t.after(() => harness.close());
   const client = await fetch(`${harness.baseUrl}/static/app.js`).then(response => response.text());
   assert.match(page, /id="openProfile"/);
   assert.match(client, /\/api\/profile/);
   assert.match(client, /\/api\/profile\/avatar/);
   assert.match(client, /\/api\/profile\/password\/change/);
   assert.match(client, /credentials:"include"/);
+});
+
+test("meeting workspace copy does not promise account-free access or unverified room capacity", async t => {
+  const pagePath = fileURLToPath(new URL("../../app/static/index.html", import.meta.url));
+  const page = await readFile(pagePath, "utf8");
+  assert.doesNotMatch(page, /No account needed/i);
+  assert.doesNotMatch(page, /No account required/i);
+  assert.doesNotMatch(page, /100\+ people/i);
+  assert.match(page, /Sign in securely · Invite your team/);
 });

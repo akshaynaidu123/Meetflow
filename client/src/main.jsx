@@ -4,8 +4,9 @@ import {
   ArrowLeft, ArrowRight, AudioLines, Check, Eye, EyeOff, LockKeyhole, Mail,
   MessageCircle, ShieldCheck, Sparkles, Users, Video
 } from "lucide-react";
-import { apiUrl, apiUrlForPage, googleAuthUrl, normalizeApiBaseUrl } from "../../shared/runtime-config.js";
+import { apiUrl, apiUrlForPage, consumePasswordResetToken, googleAuthUrl, normalizeApiBaseUrl, safeMeetingDestination } from "../../shared/runtime-config.js";
 import { parseApiResponse } from "../../shared/api-response.js";
+import { authErrorMessage } from "./auth-errors.js";
 import "./style.css";
 
 const apiBaseUrl = normalizeApiBaseUrl(import.meta.env.VITE_API_BASE_URL);
@@ -21,21 +22,23 @@ async function requestApi(path, body) {
   return parseApiResponse(response);
 }
 
-function dashboardDestination() {
+function dashboardPath() {
   const query = new URLSearchParams(location.search);
-  const next = query.get("next");
-  if (next?.startsWith("/") && !next.startsWith("//")) {
-    return /^\/meetings(?:[?#]|$)/.test(next) && apiBaseUrl
-      ? apiUrl(next, apiBaseUrl)
-      : next;
-  }
+  const next = safeMeetingDestination(query.get("next"), location.origin);
+  if (next) return next;
   const code = query.get("meeting");
-  const destination = code ? `/meetings?meeting=${encodeURIComponent(code)}` : "/meetings";
-  return apiBaseUrl ? apiUrl(destination, apiBaseUrl) : destination;
+  return code && /^[A-Za-z0-9]{8}$/.test(code)
+    ? `/meetings?meeting=${encodeURIComponent(code.toUpperCase())}`
+    : "/meetings";
+}
+
+function dashboardDestination() {
+  const path = dashboardPath();
+  return apiBaseUrl ? apiUrl(path, apiBaseUrl) : path;
 }
 
 function welcomeDestination(returning = false) {
-  const query = new URLSearchParams({ next: dashboardDestination() });
+  const query = new URLSearchParams({ next: dashboardPath() });
   if (returning) query.set("returning", "1");
   return `/welcome?${query}`;
 }
@@ -166,15 +169,7 @@ function LoginPage() {
   const [googleError, setGoogleError] = useState("");
 
   useEffect(() => {
-    const reason = new URLSearchParams(location.search).get("authError");
-    const messages = {
-      google_not_configured: "Google sign-in is not configured yet. Contact your administrator.",
-      google_cancelled: "Google sign-in was cancelled. You can try again or use email.",
-      google_failed: "Google sign-in could not be completed. Please try again.",
-      google_unverified: "Use a Google account with a verified email address.",
-      google_account_conflict: "This email is already linked to a different Google account."
-    };
-    if (reason) setGoogleError(messages[reason] || messages.google_failed);
+    setGoogleError(authErrorMessage(location.search));
   }, []);
 
   async function submit(event) {
@@ -376,12 +371,18 @@ function ForgotPasswordPage() {
 }
 
 function ResetPasswordPage() {
-  const token = new URLSearchParams(location.search).get("token") || "";
+  const [token, setToken] = useState("");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
   const [visible, setVisible] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+
+  useEffect(() => {
+    const result = consumePasswordResetToken(location.href);
+    if (result.token) history.replaceState(history.state, "", result.cleanUrl);
+    setToken(result.token);
+  }, []);
 
   async function submit(event) {
     event.preventDefault();

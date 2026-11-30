@@ -1,4 +1,4 @@
-import { Router } from "express";
+import express, { Router } from "express";
 import { rateLimit } from "express-rate-limit";
 import { createHash, randomBytes } from "node:crypto";
 import { OAuth2Client } from "google-auth-library";
@@ -79,6 +79,19 @@ function clearTransientCookie(res, name) {
     sameSite: config.nodeEnv === "production" ? "none" : "lax",
     path: "/"
   });
+}
+
+export function googleAuthorizationOptions(state, nodeEnv = config.nodeEnv) {
+  return {
+    access_type: "online",
+    scope: ["openid", "email", "profile"],
+    state,
+    ...(nodeEnv === "production" ? { response_mode: "form_post" } : {})
+  };
+}
+
+export function isGoogleCallbackMethodAllowed(method, nodeEnv = config.nodeEnv) {
+  return nodeEnv !== "production" || method === "POST";
 }
 
 export function createAuthRouter({
@@ -201,7 +214,7 @@ router.post("/password/reset-request", authRateLimit, async (req, res, next) => 
     );
     try {
       const resetUrl = new URL("/reset-password", config.clientOrigin);
-      resetUrl.searchParams.set("token", token);
+      resetUrl.hash = new URLSearchParams({ token }).toString();
       await deliverPasswordReset({ identity, resetUrl: resetUrl.toString() });
     } catch (error) {
       await ResetModel.deleteOne({ identity, tokenHash });
@@ -250,22 +263,24 @@ router.get("/google", (req, res) => {
   const returnOrigin = config.clientOrigins.includes(requestedOrigin) ? requestedOrigin : config.clientOrigin;
   setTransientCookie(res, "meetflow_oauth_state", state, 10 * 60 * 1000);
   setTransientCookie(res, "meetflow_oauth_origin", returnOrigin, 10 * 60 * 1000);
-  return res.redirect(oauthClient.generateAuthUrl({
-    access_type: "online",
-    scope: ["openid", "email", "profile"],
-    state
-  }));
+  return res.redirect(oauthClient.generateAuthUrl(googleAuthorizationOptions(state)));
 });
 
-router.get("/google/callback", async (req, res, next) => {
+const googleCallback = async (req, res, next) => {
+  if (!isGoogleCallbackMethodAllowed(req.method)) {
+    clearTransientCookie(res, "meetflow_oauth_state");
+    clearTransientCookie(res, "meetflow_oauth_origin");
+    return res.redirect(`${config.clientOrigin}/?authError=google_failed`);
+  }
+  const callbackParams = req.method === "POST" ? req.body || {} : req.query || {};
   const storedOrigin = req.cookies?.meetflow_oauth_origin || "";
   const returnOrigin = config.clientOrigins.includes(storedOrigin) ? storedOrigin : config.clientOrigin;
   const loginUrl = new URL("/", returnOrigin);
-  const returnedState = String(req.query?.state || "");
+  const returnedState = String(callbackParams.state || "");
   const storedState = req.cookies?.meetflow_oauth_state || "";
   clearTransientCookie(res, "meetflow_oauth_state");
   clearTransientCookie(res, "meetflow_oauth_origin");
-  if (req.query?.error === "access_denied") {
+  if (callbackParams.error === "access_denied") {
     loginUrl.searchParams.set("authError", "google_cancelled");
     return res.redirect(loginUrl.toString());
   }
@@ -277,7 +292,7 @@ router.get("/google/callback", async (req, res, next) => {
     return res.redirect(loginUrl.toString());
   }
   try {
-    const { tokens } = await oauthClient.getToken(String(req.query?.code || ""));
+    const { tokens } = await oauthClient.getToken(String(callbackParams.code || ""));
     if (!tokens.id_token) throw new Error("Google did not return an ID token.");
     const ticket = await oauthClient.verifyIdToken({ idToken: tokens.id_token, audience: config.googleClientId });
     const profile = ticket.getPayload();
@@ -317,7 +332,10 @@ router.get("/google/callback", async (req, res, next) => {
     }
     return next(error);
   }
-});
+};
+
+router.get("/google/callback", googleCallback);
+router.post("/google/callback", express.urlencoded({ extended: false, limit: "8kb" }), googleCallback);
 
 router.post("/verify-otp", authRateLimit, async (req, res, next) => {
   try {

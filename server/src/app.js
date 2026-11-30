@@ -12,8 +12,6 @@ import { verifySessionToken } from "./security.js";
 export const MAX_ROOM_PARTICIPANTS = 100;
 const staticDirectory = fileURLToPath(new URL("../../app/static/", import.meta.url));
 const meetingPage = fileURLToPath(new URL("../../app/static/index.html", import.meta.url));
-const clientBuild = fileURLToPath(new URL("../../client/dist/", import.meta.url));
-const clientIndex = fileURLToPath(new URL("../../client/dist/index.html", import.meta.url));
 
 export const app = express();
 app.disable("x-powered-by");
@@ -71,7 +69,17 @@ app.get("/static/runtime-config.js", (_req, res) => {
   }).replace(/</g, "\\u003c");
   res.type("application/javascript").set("Cache-Control", "no-store").send(`window.MEETFLOW_RUNTIME_CONFIG=${runtimeConfig};`);
 });
-app.use("/static", express.static(staticDirectory, { fallthrough: true, maxAge: config.nodeEnv === "production" ? "1d" : 0 }));
+app.use("/static", (req, res, next) => {
+  let requestedPath;
+  try {
+    requestedPath = decodeURIComponent(req.path).replace(/\/+$/, "").toLowerCase();
+  } catch {
+    return res.status(400).json({ detail: "Invalid asset path." });
+  }
+  if (requestedPath === "/index.html") return res.sendStatus(404);
+  return next();
+});
+app.use("/static", express.static(staticDirectory, { index: false, fallthrough: true, maxAge: config.nodeEnv === "production" ? "1d" : 0 }));
 
 app.get("/api/meetings", requireAuth, async (req, res, next) => {
   try {
@@ -162,19 +170,24 @@ app.put("/api/meetings/:code/notes", requireAuth, async (req, res, next) => {
 
 app.get("/meetings", (req, res, next) => {
   if (!verifySessionToken(req.cookies?.[config.sessionCookie], config.jwtSecret)) {
-    return res.redirect(`/?next=${encodeURIComponent(`${req.path}${req.url.includes("?") ? req.url.slice(req.path.length) : ""}`)}`);
+    const frontendUrl = new URL("/", config.clientOrigin);
+    const code = String(req.query?.meeting || "");
+    const nextPath = /^[A-Za-z0-9]{8}$/.test(code)
+      ? `/meetings?meeting=${encodeURIComponent(code.toUpperCase())}`
+      : "/meetings";
+    frontendUrl.searchParams.set("next", nextPath);
+    return res.redirect(frontendUrl.toString());
   }
   return requireAuth(req, res, next);
 }, (_req, res) => {
   res.sendFile(meetingPage);
 });
 
-app.use(express.static(clientBuild, { index: false, fallthrough: true }));
-app.get("*splat", (req, res, next) => {
-  if (req.path.startsWith("/api/") || req.path.startsWith("/ws/")) return next();
-  res.sendFile(clientIndex, error => {
-    if (error) next(error);
-  });
+app.get("/", (_req, res) => {
+  res.redirect(302, config.clientOrigin);
+});
+app.use((req, res) => {
+  res.status(404).json({ detail: "Route not found." });
 });
 
 app.use((error, _req, res, _next) => {
