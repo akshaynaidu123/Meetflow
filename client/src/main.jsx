@@ -454,7 +454,7 @@ function AuthApp() {
 
   useEffect(() => {
     if (meetingsPage && apiBaseUrl) {
-      location.replace(apiUrl(`${path}${location.search}${location.hash}`, apiBaseUrl));
+      location.replace(apiUrl(`${path}${location.search}`, apiBaseUrl));
       return undefined;
     }
     if (welcome) return undefined;
