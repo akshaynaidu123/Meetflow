@@ -20,6 +20,7 @@ export async function parseApiResponse(response) {
   if (!response.ok) {
     const error = new Error(data?.detail || `Request failed (${response.status}).`);
     error.status = response.status;
+    if (typeof data?.code === "string") error.code = data.code;
     throw error;
   }
 

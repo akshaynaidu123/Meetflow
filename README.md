@@ -63,6 +63,8 @@ npm test
 npm run build
 ```
 
+`npm test` uses model and email-provider mocks; it does not verify live MongoDB writes or email delivery.
+
 The existing Python test suite for the original FastAPI backend remains available with `python -m pytest`, but the MERN application is started with Node.js. The Python backend is no longer the app entry point.
 
 ## Deploying on Vercel
