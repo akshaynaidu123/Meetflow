@@ -249,6 +249,23 @@ test("session tokens reject invalid signatures and expire", () => {
   assert.equal(security.verifySessionToken(token, process.env.JWT_SECRET, now + 8 * 24 * 60 * 60 * 1000), null);
 });
 
+test("logout expires the HttpOnly session cookie", async t => {
+  const harness = await openHarness();
+  t.after(() => closeHarness(harness));
+
+  const response = await fetch(`${harness.baseUrl}/logout`, {
+    method: "POST",
+    headers: { cookie: "meetflow_session=expired-session-value" }
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { ok: true });
+  const clearedCookie = response.headers.getSetCookie().find(cookie => cookie.startsWith("meetflow_session="));
+  assert.ok(clearedCookie);
+  assert.match(clearedCookie, /HttpOnly/i);
+  assert.match(clearedCookie, /SameSite=Lax/i);
+  assert.match(clearedCookie, /Expires=/i);
+});
+
 test("Google OAuth creates a first-time account and issues the normal Meetflow session", async t => {
   const profile = {
     sub: "google-new-user",
@@ -528,6 +545,30 @@ test("password accounts verify email, authenticate, and reset passwords", async 
     identifier: "taylor@example.com", password: "fresh123"
   });
   assert.equal(newLogin.status, 200);
+});
+
+test("expired password-reset tokens cannot change an account password", async t => {
+  let resetEmail;
+  const harness = await openHarness(undefined, async details => { resetEmail = details; });
+  t.after(() => closeHarness(harness));
+  const originalHash = await security.hashPassword("original123");
+  const user = await harness.UserModel.create({
+    displayName: "Reset Member",
+    email: "reset.member@example.com",
+    passwordHash: originalHash,
+    verifiedAt: new Date()
+  });
+
+  const requested = await post(harness.baseUrl, "/password/reset-request", { identifier: user.email });
+  assert.equal(requested.status, 200);
+  const resetUrl = new URL(resetEmail.resetUrl);
+  const token = new URLSearchParams(resetUrl.hash.slice(1)).get("token");
+  assert.ok(token);
+  harness.resets.get(user.email).expiresAt = new Date(Date.now() - 1000);
+
+  const expired = await post(harness.baseUrl, "/password/reset", { token, password: "newpassword123" });
+  assert.equal(expired.status, 400);
+  assert.equal(harness.users[0].passwordHash, originalHash);
 });
 
 test("a Google-only account cannot password-login without creating or assigning a password", async t => {

@@ -6,6 +6,7 @@ import { config } from "./config.js";
 import { isDevelopmentOrigin } from "./cors.js";
 import { connectToDatabase } from "./database.js";
 import { Meeting, User } from "./models.js";
+import { joinableMeetingFilter } from "./meeting-access.js";
 import { verifySessionToken } from "./security.js";
 import { attachRoomSignaling } from "./signaling.js";
 import { closeServersGracefully } from "./lifecycle.js";
@@ -55,11 +56,16 @@ async function authorizeUpgrade(request) {
   const claims = verifySessionToken(cookieValue(request.headers.cookie, config.sessionCookie), config.jwtSecret);
   if (!claims) return null;
   const [user, meeting] = await Promise.all([
-    User.findById(claims.sub).select("_id").lean(),
-    Meeting.findOne({ code: match[1].toUpperCase(), status: { $ne: "cancelled" } }).select("code").lean()
+    User.findById(claims.sub).select("_id displayName").lean(),
+    Meeting.findOne(joinableMeetingFilter(match[1])).select("code owner").lean()
   ]);
   if (!user || !meeting) return null;
-  return { room: meeting.code, participantId: match[2] };
+  return {
+    room: meeting.code,
+    participantId: match[2],
+    displayName: user.displayName,
+    isHost: String(meeting.owner) === String(user._id)
+  };
 }
 
 server.on("upgrade", async (request, socket, head) => {
