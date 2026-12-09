@@ -4,6 +4,7 @@ import {
   ArrowLeft, ArrowRight, AudioLines, Check, Eye, EyeOff, LockKeyhole, Mail,
   MessageCircle, ShieldCheck, Sparkles, Users, Video
 } from "lucide-react";
+import { Analytics } from "@vercel/analytics/react";
 import { apiUrl, apiUrlForPage, consumePasswordResetToken, googleAuthUrl, normalizeApiBaseUrl, safeMeetingDestination } from "../../shared/runtime-config.js";
 import { parseApiResponse } from "../../shared/api-response.js";
 import { authErrorMessage } from "./auth-errors.js";
@@ -473,7 +474,7 @@ function AuthApp() {
         : path === "/reset-password" ? <ResetPasswordPage />
           : path === "/verify-email" ? <VerifyPage />
             : <LoginPage />;
-  return <>{sessionError && <p className="session-error" role="alert">{sessionError}</p>}{page}</>;
+  return <>{sessionError && <p className="session-error" role="alert">{sessionError}</p>}{page}<Analytics /></>;
 }
 
 createRoot(document.getElementById("root")).render(<AuthApp />);
